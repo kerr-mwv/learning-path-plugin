@@ -30,6 +30,7 @@ jobs:
         run: |
           mkdir -p release
           cp dist/main.js dist/styles.css dist/manifest.json README.md release/
+          cp dist/backend.cjs release/
           cp -r docs release/ 2>/dev/null || true
           cd release
           zip -r ../release.zip .
@@ -57,5 +58,6 @@ jobs:
           VERSION=$(node -p "require('./manifest.json').version")
           gh release create "v${VERSION}" \
             --title "v${VERSION}" \
-            --notes "Release v${VERSION}" \
-            release.zip
+            --generate-notes \
+            release.zip 2>/dev/null || \
+          gh release upload "v${VERSION}" release.zip --clobber
