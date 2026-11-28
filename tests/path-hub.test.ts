@@ -326,22 +326,28 @@ test("Architect chat sends, shows busy state and adopts notification snapshots a
     );
     assert.equal(fixture.find("mountStandardComposer").props.composer.value, "");
 
-    // Create a Path starts a fresh Architect conversation and opens the refine surface.
+    // Create a Path starts a fresh Architect conversation and opens the pane
+    // without claiming refinement: the toggle label stays off.
     const create = liveButtons(fixture).find((button) => button.props.label === "Create a Path")!;
     await create.props.onClick();
     await fixture.flush();
     assert.equal(fixture.calls.filter((call) => call.name === "architect.create").length, 0,
       "opening the composer must leave time to select a model before creating a conversation");
     assert.equal(fixture.find("mountStandardComposer").props.model.disabled, false);
+    assert.ok(
+      liveButtons(fixture).every((button) => button.props.label !== "Refine Path · on"),
+      "Create a Path leaves the Refine Path toggle off immediately, not only after the next repaint",
+    );
     fixture.emit("paths-changed", { id: path.id });
     await fixture.flush();
     assert.equal(fixture.find("mountStandardComposer").props.model.disabled, false,
       "a path refresh must not replace the new model-selection draft with the old chat");
+    assert.equal(fixture.root.querySelector<HTMLElement>(".lp-architect-pane")!.hidden, false,
+      "Create a Path opens the Architect surface");
     assert.ok(
-      liveButtons(fixture).some((button) => button.props.label === "Refine Path · on"),
-      "Create a Path opens the Architect surface",
+      liveButtons(fixture).every((button) => button.props.label !== "Refine Path · on"),
+      "a fresh new-path draft is creation, not refinement: the Refine Path toggle stays off",
     );
-    assert.equal(fixture.root.querySelector<HTMLElement>(".lp-architect-pane")!.hidden, false);
   } finally {
     fixture.restore();
   }
@@ -446,12 +452,52 @@ test("Refine Path over an unsent draft opens the selected path's conversation", 
     await fixture.flush();
     assert.equal(fixture.find("mountStandardComposer").props.model.disabled, false, "a new draft is open");
     const refine = () => liveButtons(fixture).find((button) => String(button.props.label).startsWith("Refine Path"))!;
-    await refine().props.onClick(); // close
-    await refine().props.onClick(); // reopen for the selected path
+    // One press refines: the selected path's conversation replaces the draft.
+    await refine().props.onClick();
     await fixture.flush();
     assert.equal(fixture.find("mountStandardComposer").props.model.disabled, true,
       "the path's existing conversation replaced the draft");
     assert.equal(fixture.calls.filter((call) => call.name === "architect.create").length, 0);
+    assert.ok(liveButtons(fixture).some((button) => button.props.label === "Refine Path · on"),
+      "the pane now refines the selected path");
+    // While refining the selected path, the toggle closes the pane again.
+    await refine().props.onClick();
+    await fixture.flush();
+    assert.equal(fixture.root.querySelector<HTMLElement>(".lp-architect-pane")!.hidden, true);
+  } finally {
+    fixture.restore();
+  }
+});
+
+test("switching paths must not steal the pane from a running new-path conversation", async () => {
+  const linear = makePath();
+  const geometry = { ...makePath(), id: "path-geometry", title: "Geometry", architectChatId: "chat-geometry" };
+  const fixture = createViewFixture({
+    paths: [linear, geometry],
+    conversations: [snapshot("chat-architect"), snapshot("chat-geometry")],
+  });
+  try {
+    await mounted(fixture);
+    await liveButtons(fixture).find((button) => button.props.label === "Create a Path")!.props.onClick();
+    const composer = fixture.find("mountStandardComposer");
+    await composer.props.composer.onChange("Teach me shaders");
+    await composer.props.composer.onSend();
+    await fixture.flush();
+    assert.equal(fixture.calls.filter((call) => call.name === "architect.create").length, 1);
+    const geometryLoads = () => fixture.calls.filter((call) => call.name === "architect.get" &&
+      (call.input as { id: string }).id === "chat-geometry").length;
+
+    // The learner browses to another path while the new-path run is working.
+    setSelect(fixture.root.querySelector<HTMLSelectElement>(".lp-path-select")!, "path-geometry");
+    await fixture.flush();
+    assert.equal(geometryLoads(), 0,
+      "selecting another path must not load its conversation over the run in progress");
+
+    // Nor may a background refresh for that other path swap the pane away.
+    fixture.emit("paths-changed", { id: "path-geometry" });
+    await fixture.flush();
+    assert.equal(geometryLoads(), 0,
+      "a background refresh must not steal an unclaimed new-path conversation");
   } finally {
     fixture.restore();
   }
