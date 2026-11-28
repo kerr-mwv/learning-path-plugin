@@ -284,7 +284,10 @@ export function mountPathHub(
    * refreshes and node switches (the ledger is for the path, not one node);
    * a closed window or a new path resets to the details tab. */
   let inspectorTab: "details" | "workspace" = "details";
-  let refineOpen = false;
+  /** Whether the Architect pane is visible. Visibility is separate from
+   * refinement: Create a Path also opens the pane, but on a fresh draft rather
+   * than the selected path's conversation. */
+  let architectOpen = false;
   /** Path whose Architect conversation was last opened automatically. Background
    * refreshes for the same path never switch away from the conversation in view. */
   let autoLoadedPathId: string | null = null;
@@ -799,13 +802,16 @@ export function mountPathHub(
     }
 
     createButton.update({ disabled: false });
+    // The toggle reads "on" only while the pane shows the selected path's own
+    // conversation — never while it is open on a fresh new-path draft.
+    const refineOn = architectOpen && path?.architectChatId === pane.conversationId();
     refineButton.update({
-      label: refineOpen ? "Refine Path · on" : "Refine Path",
-      variant: refineOpen ? "secondary" : "outline",
+      label: refineOn ? "Refine Path · on" : "Refine Path",
+      variant: refineOn ? "secondary" : "outline",
     });
     exportButton.update({ disabled: path === null });
     // Keep the Architect visible while there is no path yet: that is how one is made.
-    architectContainer.hidden = !refineOpen && summaries.length > 0;
+    architectContainer.hidden = !architectOpen && summaries.length > 0;
     // With the Architect pane closed, the path roadmap owns the whole
     // section instead of an empty second grid column.
     body.classList.toggle("lp-hub-body-single", architectContainer.hidden);
@@ -910,11 +916,20 @@ export function mountPathHub(
       showError(null);
       renderAll();
 
-      if (path?.architectChatId && !pane.isNewDraft() && path.id !== autoLoadedPathId) {
+      // Background refreshes sync the pane to the selected path's
+      // conversation, but never steal a conversation no path claims: a
+      // new-path run in progress keeps the screen until it saves (or the
+      // learner explicitly switches).
+      const paneChat = pane.conversationId();
+      const paneClaimed =
+        paneChat === null || summaries.some((entry) => entry.architectChatId === paneChat);
+      if (path?.architectChatId && paneClaimed && !pane.isNewDraft() && path.id !== autoLoadedPathId) {
         autoLoadedPathId = path.id;
-        if (pane.conversationId() !== path.architectChatId) {
+        if (paneChat !== path.architectChatId) {
           await pane.load(path.architectChatId);
         }
+        // The conversation id drives the toggle label; repaint once it is in.
+        renderHeader();
       }
     } catch (problem) {
       if (!live(token)) return;
@@ -935,6 +950,8 @@ export function mountPathHub(
     if (path?.id === pathId && path.architectChatId && pane.isNewDraft()) {
       autoLoadedPathId = path.id;
       await pane.load(path.architectChatId);
+      // The conversation id drives the toggle label; repaint once it is in.
+      renderHeader();
     }
   }
 
@@ -1012,13 +1029,15 @@ export function mountPathHub(
 
   async function discussPivot(pivot: PivotSuggestion, node: PathNode): Promise<void> {
     if (disposed || signal.aborted) return;
-    refineOpen = true;
+    architectOpen = true;
     renderHeader();
     // A pivot belongs to this path: discuss it in the path's own Architect
     // conversation, not in an unsent new-path draft or another path's chat.
     if (path?.architectChatId && pane.conversationId() !== path.architectChatId) {
       await pane.load(path.architectChatId);
       if (disposed || signal.aborted) return;
+      // The conversation id drives the toggle label; repaint once it is in.
+      renderHeader();
     }
     await pane.discuss(pivotDiscussionPrompt(pivot, node));
   }
@@ -1233,7 +1252,10 @@ export function mountPathHub(
       size: "sm",
       onClick: () => {
         if (signal.aborted || disposed) return;
-        refineOpen = true;
+        // Opening the pane on a fresh draft is creation, not refinement: the
+        // toggle label stays off, and pressing Refine Path still loads the
+        // selected path's conversation.
+        architectOpen = true;
         renderHeader();
         pane.startNew();
       },
@@ -1248,17 +1270,25 @@ export function mountPathHub(
       label: "Refine Path",
       variant: "outline",
       size: "sm",
-      onClick: () => {
+      onClick: async () => {
         if (signal.aborted || disposed) return;
-        refineOpen = !refineOpen;
+        // Already refining the selected path: the toggle closes the pane.
+        if (architectOpen && path?.architectChatId === pane.conversationId()) {
+          architectOpen = false;
+          renderHeader();
+          return;
+        }
+        architectOpen = true;
         renderHeader();
-        if (!refineOpen) return;
-        // Refine Path always means the selected path's conversation, even over an unsent draft.
+        // Refine Path always means the selected path's conversation, even over
+        // an unsent draft or a new-path run in progress.
         if (path?.architectChatId) {
-          if (pane.conversationId() !== path.architectChatId) void pane.load(path.architectChatId);
+          if (pane.conversationId() !== path.architectChatId) await pane.load(path.architectChatId);
         } else if (!pane.conversationId()) {
           pane.startNew();
         }
+        // The conversation id drives the toggle label; repaint once it is in.
+        renderHeader();
       },
     },
     { signal },
