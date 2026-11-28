@@ -1254,10 +1254,11 @@ export function mountPathHub(
         if (signal.aborted || disposed) return;
         // Opening the pane on a fresh draft is creation, not refinement: the
         // toggle label stays off, and pressing Refine Path still loads the
-        // selected path's conversation.
+        // selected path's conversation. Render only after the draft is open,
+        // or the label still reads the conversation startNew cleared.
         architectOpen = true;
-        renderHeader();
         pane.startNew();
+        renderHeader();
       },
     },
     { signal },

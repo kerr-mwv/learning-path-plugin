@@ -334,6 +334,10 @@ test("Architect chat sends, shows busy state and adopts notification snapshots a
     assert.equal(fixture.calls.filter((call) => call.name === "architect.create").length, 0,
       "opening the composer must leave time to select a model before creating a conversation");
     assert.equal(fixture.find("mountStandardComposer").props.model.disabled, false);
+    assert.ok(
+      liveButtons(fixture).every((button) => button.props.label !== "Refine Path · on"),
+      "Create a Path leaves the Refine Path toggle off immediately, not only after the next repaint",
+    );
     fixture.emit("paths-changed", { id: path.id });
     await fixture.flush();
     assert.equal(fixture.find("mountStandardComposer").props.model.disabled, false,
