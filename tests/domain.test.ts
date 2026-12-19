@@ -318,6 +318,53 @@ test("plugin settings validate artifact defaults per node type", () => {
   assert.equal(result.ok, false);
 });
 
+test("pedagogy settings validate profile, target depth, and familiarity hint", () => {
+  // Empty settings have no pedagogy.
+  assert.deepEqual(parsePluginSettings({}), { artifactDefaults: {} });
+
+  // Valid pedagogy settings.
+  const settings = parsePluginSettings({
+    pedagogy: {
+      profile: "axiomatic",
+      targetDepth: "L4",
+      familiarityHint: "some calculus, no proof experience",
+    },
+  });
+  assert.equal(settings.pedagogy?.profile, "axiomatic");
+  assert.equal(settings.pedagogy?.targetDepth, "L4");
+  assert.equal(settings.pedagogy?.familiarityHint, "some calculus, no proof experience");
+
+  // All profiles are accepted.
+  for (const profile of ["default", "axiomatic", "model_conditional", "mechanistic", "applied_quant"] as const) {
+    const s = parsePluginSettings({ pedagogy: { profile, targetDepth: "L3" } });
+    assert.equal(s.pedagogy?.profile, profile);
+  }
+
+  // All depths are accepted.
+  for (const depth of ["L2", "L3", "L4", "L5"] as const) {
+    const s = parsePluginSettings({ pedagogy: { profile: "default", targetDepth: depth } });
+    assert.equal(s.pedagogy?.targetDepth, depth);
+  }
+
+  // Invalid profile rejected.
+  assert.throws(
+    () => parsePluginSettings({ pedagogy: { profile: "socratic", targetDepth: "L3" } }),
+    /profile: must be one of/,
+  );
+
+  // Invalid depth rejected.
+  assert.throws(
+    () => parsePluginSettings({ pedagogy: { profile: "default", targetDepth: "L6" } }),
+    /targetDepth: must be one of/,
+  );
+
+  // Missing required fields rejected.
+  assert.throws(
+    () => parsePluginSettings({ pedagogy: { targetDepth: "L3" } }),
+    /profile/,
+  );
+});
+
 test("workspace kinds and link relations are exactly the v1 set", () => {
   assert.deepEqual(WORKSPACE_ITEM_KINDS, ["note", "session_artifact", "source", "code"]);
   assert.deepEqual(WORKSPACE_LINK_RELS, ["grounds", "informs", "produced_by"]);

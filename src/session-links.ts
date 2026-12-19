@@ -17,6 +17,7 @@ import type {
   PivotProposalType,
   PivotSuggestion,
   ProgressionState,
+  WatchpointSuggestion,
 } from "./domain.ts";
 
 export interface ChatLinkLocation {
@@ -360,4 +361,156 @@ export function resolvePivotSuggestion(
 export function kindMatchesAgent(kind: ChildSessionKind, agent: string): boolean {
   if (kind === "practice") return agent === "practice";
   return agent === "prober" || agent === "teacher";
+}
+
+/** Input for creating graph-derived watchpoint suggestions on a node. */
+export interface WatchpointSuggestionInput {
+  readonly propositionId: string;
+  readonly statement: string;
+  readonly rationale: string;
+}
+
+/** Add graph-derived watchpoint suggestions to a node. Skips propositions
+ * already suggested (pending or resolved) and propositions already covered by
+ * an existing error entry. Returns the updated path and the new suggestions. */
+export function suggestWatchpoints(
+  path: LearningPath,
+  nodeId: string,
+  inputs: readonly WatchpointSuggestionInput[],
+  now: string,
+  idPrefix: string,
+): { path: LearningPath; suggestions: readonly WatchpointSuggestion[]; changed: boolean } {
+  const node = findNode(path, nodeId);
+  if (!node) {
+    throw new DomainValidationError([{ path: "nodeId", message: `unknown node id "${nodeId}"` }]);
+  }
+
+  const existing = node.watchpointSuggestions ?? [];
+  const existingPropositionIds = new Set(existing.map((s) => s.propositionId));
+  // Also skip propositions whose statement already appears in the error ledger.
+  const existingErrorStatements = new Set(node.errors.map((e) => e.summary.toLowerCase()));
+
+  const fresh = inputs.filter(
+    (input) =>
+      !existingPropositionIds.has(input.propositionId) &&
+      !existingErrorStatements.has(input.statement.toLowerCase()),
+  );
+  if (fresh.length === 0) return { path, suggestions: [], changed: false };
+
+  const created: WatchpointSuggestion[] = fresh.map((input, index) => ({
+    id: `${idPrefix}_${index}`,
+    propositionId: input.propositionId,
+    statement: input.statement,
+    rationale: input.rationale,
+    status: "pending",
+    createdAt: now,
+  }));
+
+  const modules = path.modules.map((module) => {
+    if (!module.nodes.some((n) => n.id === nodeId)) return module;
+    return {
+      ...module,
+      nodes: module.nodes.map((n) =>
+        n.id === nodeId
+          ? { ...n, watchpointSuggestions: [...existing, ...created] }
+          : n,
+      ),
+    };
+  });
+
+  return {
+    path: { ...path, updatedAt: now, modules },
+    suggestions: created,
+    changed: true,
+  };
+}
+
+export type WatchpointAction = "accept" | "dismiss";
+
+export interface WatchpointResolution {
+  readonly path: LearningPath;
+  readonly suggestion: WatchpointSuggestion;
+  readonly errorEntry: ErrorEntry | null;
+  readonly changed: boolean;
+}
+
+/** Resolve a watchpoint suggestion. Accepting converts it to an error-ledger
+ * entry (category: cue_failure) so it travels forward as a watchpoint.
+ * Dismissing simply marks the suggestion dismissed. */
+export function resolveWatchpointSuggestion(
+  path: LearningPath,
+  nodeId: string,
+  suggestionId: string,
+  action: WatchpointAction,
+  now: string,
+  newErrorId: string,
+): WatchpointResolution {
+  const node = findNode(path, nodeId);
+  if (!node) {
+    throw new DomainValidationError([{ path: "nodeId", message: `unknown node id "${nodeId}"` }]);
+  }
+  const suggestion = (node.watchpointSuggestions ?? []).find((s) => s.id === suggestionId);
+  if (!suggestion) {
+    throw new DomainValidationError([
+      { path: "suggestionId", message: `unknown watchpoint suggestion "${suggestionId}" on node "${nodeId}"` },
+    ]);
+  }
+
+  const targetStatus = action === "accept" ? "accepted" : "dismissed";
+  if (suggestion.status !== "pending") {
+    if (suggestion.status === targetStatus) {
+      return { path, suggestion, errorEntry: null, changed: false };
+    }
+    throw new DomainValidationError([
+      {
+        path: "suggestionId",
+        message: `suggestion "${suggestionId}" is already ${suggestion.status}; it cannot be ${targetStatus}`,
+      },
+    ]);
+  }
+
+  const resolved: WatchpointSuggestion = {
+    ...suggestion,
+    status: targetStatus,
+    resolvedAt: now,
+  };
+
+  let errorEntry: ErrorEntry | null = null;
+  let updatedErrors = node.errors;
+  if (action === "accept") {
+    errorEntry = {
+      id: newErrorId,
+      category: "cue_failure",
+      summary: `Graph-suggested watchpoint: ${suggestion.statement}`,
+      resolved: false,
+      createdAt: now,
+      notes: suggestion.rationale,
+    };
+    updatedErrors = [...node.errors, errorEntry];
+  }
+
+  const modules = path.modules.map((module) => {
+    if (!module.nodes.some((n) => n.id === nodeId)) return module;
+    return {
+      ...module,
+      nodes: module.nodes.map((n) =>
+        n.id === nodeId
+          ? {
+              ...n,
+              errors: updatedErrors,
+              watchpointSuggestions: (n.watchpointSuggestions ?? []).map((s) =>
+                s.id === suggestionId ? resolved : s,
+              ),
+            }
+          : n,
+      ),
+    };
+  });
+
+  return {
+    path: { ...path, updatedAt: now, modules },
+    suggestion: resolved,
+    errorEntry,
+    changed: true,
+  };
 }

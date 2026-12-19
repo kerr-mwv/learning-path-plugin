@@ -233,6 +233,40 @@ material, and identify prerequisite gaps. Results include provenance (which
 sessions touched each proposition). Graph presence is not mastery — the
 Architect is instructed to treat results as hints to verify with the learner.
 
+## Pedagogy profiles and target depth
+
+Settings → Learning Paths → Pedagogy configures a **pedagogy profile** and
+**target depth** that shape how the Architect designs paths and how child
+sessions pitch their teaching.
+
+**Profiles:**
+
+| Profile | Epistemic stance | Artifact preference |
+| --- | --- | --- |
+| `default` | Framework defaults | Catalog recommendation |
+| `axiomatic` | First principles, deductive from definitions | `derivation_trace`, `encoding_exercise` |
+| `model_conditional` | When models apply and break | Contrast nodes, boundary exploration |
+| `mechanistic` | Step-by-step how things work | `micro_code`, `derivation_trace` |
+| `applied_quant` | Quantitative problems, real applications | `micro_code`, numeric checkpoints |
+
+**Target depths:** `L2` (familiar), `L3` (working), `L4` (fluent), `L5` (expert).
+Depth shapes node complexity, artifact expectations, and checkpoint difficulty.
+
+An optional **familiarity hint** (e.g. "some calculus, no proof experience")
+calibrates the starting point. A path can override the plugin-level pedagogy
+settings. The Architect applies the profile silently — it shapes design
+decisions without being mentioned to the learner.
+
+## Graph-derived watchpoint suggestions
+
+The Node Inspector can search the knowledge graph for propositions relevant to
+the selected node and offer them as **advisory watchpoint suggestions**. Each
+suggestion shows the proposition statement and a rationale. The learner can
+**accept** (converts to a `cue_failure` error-ledger entry that travels forward
+as a watchpoint) or **dismiss** (marks the suggestion dismissed, changes
+nothing). Suggestions are deduplicated — already-suggested or already-in-ledger
+propositions are not re-offered.
+
 **Intentional delivery boundary:** the opening brief from `sessions.prepare` is
 staged as a learner-visible user message. It therefore never contains retrieved
 graph propositions, even when enabled. Agent-only context is added when a linked
@@ -435,7 +469,7 @@ and offers no such affordance.
 
 | Path | What |
 | --- | --- |
-| `src/domain.ts` | Validated schema, node types, artifact catalog, settings |
+| `src/domain.ts` | Validated schema, node types, artifact catalog, settings, pedagogy profiles |
 | `src/framework.ts` | Architect system prompt and child-session brief builder |
 | `src/store.ts` | Versioned atomic JSON store under `ctx.dataDirectory` |
 | `src/export.ts` | Deterministic JSON/Markdown path exports and browser download |
@@ -487,7 +521,7 @@ typecheck` explains this if the folder is missing.
 | --- | --- |
 | `domain`, `framework` | Schema validation, prompt/brief invariants, no scheduling language |
 | `store` | Atomic writes, corrupt/future-version refusal, source dedupe |
-| `backend`, `diagnostics`, `session-rpc` | Architect lifecycle, RPC writes, watchpoints, pivots, settings, deletion, prior-learning graph search |
+| `backend`, `diagnostics`, `session-rpc` | Architect lifecycle, RPC writes, watchpoints, pivots, settings, deletion, prior-learning graph search, watchpoint suggestions |
 | `native-bridge`, `tool-renderers` | Zero tools for unlinked chats; brief/progress/error/pivot delivery |
 | `path-hub*`, `session-*`, `error-ledger`, `pivot-banner`, `settings-page` | View lifecycle, tree, dialogs, session launch/link/navigation |
 | `build` | `dist/` layout, manifest, symlink and `dist/data` refusal |

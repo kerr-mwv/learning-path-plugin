@@ -43,6 +43,7 @@ import {
   parsePathFolder,
   parsePathTag,
   parsePluginSettings,
+  formatSourceAnchor,
 } from "./domain.ts";
 import type {
   ArchitectPreferences,
@@ -56,6 +57,7 @@ import type {
 } from "./domain.ts";
 import { buildChildSessionBrief } from "./framework.ts";
 import { exportLearningPath } from "./export.ts";
+import { readGraphPropositions, searchGraph } from "./graph-context.ts";
 import { registerNativeBridge } from "./native-bridge.ts";
 import { probeOpenCodeAcp } from "./opencode-acp.ts";
 import type { OpenCodeProbeResult, OpenCodeRunOptions, OpenCodeRunResult } from "./opencode-acp.ts";
@@ -71,9 +73,11 @@ import {
   findChatLink,
   removeChildLink,
   resolvePivotSuggestion,
+  resolveWatchpointSuggestion,
+  suggestWatchpoints,
   updateErrorEntry,
 } from "./session-links.ts";
-import type { PivotAction } from "./session-links.ts";
+import type { PivotAction, WatchpointAction } from "./session-links.ts";
 import {
   MAX_SOURCE_BYTES,
   THINKING_LEVELS,
@@ -1004,6 +1008,71 @@ export function activate(ctx: PluginBackendContext, options: BackendActivationOp
       path: saved,
       pivot: resolution.pivot,
       insertedNode: resolution.insertedNode,
+      changed: true,
+    };
+  });
+
+  // Graph-derived watchpoint suggestions: search the knowledge graph for
+  // propositions relevant to a node and offer them as advisory watchpoints.
+  handle("path.suggestWatchpoints", (input) => {
+    if (ctx.signal.aborted) throw new Error("The Learning Path plugin is shutting down.");
+    const value = object(input, "path.suggestWatchpoints");
+    const pathId = readText(value.pathId, "pathId", { max: 128 });
+    const nodeId = readText(value.nodeId, "nodeId", { max: 128 });
+    const path = store.path(pathId);
+    if (!path) throw new Error(`Unknown path: ${pathId}`);
+    const node = path.modules.flatMap((m) => m.nodes).find((n) => n.id === nodeId);
+    if (!node) throw new Error(`Unknown node: ${nodeId}`);
+
+    const propositions = readGraphPropositions(ctx);
+    if (propositions.length === 0) {
+      return { path, suggestions: [], changed: false, message: "Knowledge graph is empty or unavailable." };
+    }
+
+    const query = [node.title, node.goal, formatSourceAnchor(node.sourceAnchor)].join(" ");
+    const entries = searchGraph(query, propositions);
+    if (entries.length === 0) {
+      return { path, suggestions: [], changed: false, message: "No relevant graph propositions found." };
+    }
+
+    const now = new Date().toISOString();
+    const idPrefix = `wp_${randomUUID().slice(0, 8)}`;
+    const inputs = entries.map((entry) => ({
+      propositionId: entry.id,
+      statement: entry.statement,
+      rationale: `Related prior learning detected from the knowledge graph. May be relevant to "${node.title}".`,
+    }));
+    const result = suggestWatchpoints(path, nodeId, inputs, now, idPrefix);
+    if (!result.changed) {
+      return { path, suggestions: [], changed: false, message: "All matching propositions already suggested or in error ledger." };
+    }
+    const saved = store.savePath(result.path);
+    emit(EVENT_PATHS_CHANGED, { id: saved.id, nodeId, updatedAt: saved.updatedAt });
+    return { path: saved, suggestions: result.suggestions, changed: true };
+  });
+
+  handle("path.resolveWatchpoint", (input) => {
+    if (ctx.signal.aborted) throw new Error("The Learning Path plugin is shutting down.");
+    const value = object(input, "path.resolveWatchpoint");
+    const pathId = readText(value.pathId, "pathId", { max: 128 });
+    const nodeId = readText(value.nodeId, "nodeId", { max: 128 });
+    const suggestionId = readText(value.suggestionId, "suggestionId", { max: 128 });
+    const action = value.action === "accept" ? "accept" : value.action === "dismiss" ? "dismiss" : null;
+    if (action === null) throw new Error("action must be 'accept' or 'dismiss'");
+    const path = store.path(pathId);
+    if (!path) throw new Error(`Unknown path: ${pathId}`);
+
+    const now = new Date().toISOString();
+    const resolution = resolveWatchpointSuggestion(path, nodeId, suggestionId, action, now, randomUUID());
+    if (!resolution.changed) {
+      return { path, suggestion: resolution.suggestion, errorEntry: resolution.errorEntry, changed: false };
+    }
+    const saved = store.savePath(resolution.path);
+    emit(EVENT_PATHS_CHANGED, { id: saved.id, nodeId, suggestionId, updatedAt: saved.updatedAt });
+    return {
+      path: saved,
+      suggestion: resolution.suggestion,
+      errorEntry: resolution.errorEntry,
       changed: true,
     };
   });

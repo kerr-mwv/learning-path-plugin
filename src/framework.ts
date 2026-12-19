@@ -23,8 +23,11 @@ import type {
   LearningPath,
   NodeType,
   PathNode,
+  PedagogyProfile,
+  PedagogySettings,
   PluginSettings,
   SourceSpine,
+  TargetDepth,
   WorkspaceManifest,
 } from "./domain.ts";
 
@@ -120,6 +123,39 @@ const settingsLines = (settings: PluginSettings | null): string => {
     .join(", ")}. A node override always wins.`;
 };
 
+const PEDAGOGY_PROFILE_GUIDE: Record<PedagogyProfile, string> = {
+  default: "No specific pedagogical stance; use the framework defaults.",
+  axiomatic: "Start from first principles and definitions. Build up theorems and procedures deductively from axioms. Prefer derivation_trace and encoding_exercise artifacts. Ensure every concept node traces back to foundational definitions.",
+  model_conditional: "Emphasize when each model or technique applies and when it breaks. Prefer contrast nodes and boundary-condition exploration. Every skill node should state its preconditions and failure modes.",
+  mechanistic: "Focus on how things work step by step. Prefer micro_code and derivation_trace artifacts. Break processes into explicit mechanical steps before abstracting.",
+  applied_quant: "Ground concepts in quantitative problems and real applications. Prefer micro_code and checkpoint nodes with numeric answers. Introduce theory through concrete worked examples.",
+};
+
+const DEPTH_GUIDE: Record<TargetDepth, string> = {
+  L2: "Target: familiarity. The learner should recognize the idea and follow along. Keep nodes accessible, favor light pre-reading and loose priming. Artifacts are optional encouragement, not expectations.",
+  L3: "Target: working knowledge. The learner should be able to use the idea with support. Include guided practice and standard artifacts. Checkpoints mix familiar problem types.",
+  L4: "Target: fluency. The learner should work independently. Prefer generative artifacts, unlabelled checkpoints, and interleaving that forces discrimination between related concepts.",
+  L5: "Target: expertise. The learner should synthesize and extend. Use integrative checkpoints without scaffolding, proactive contrast nodes for subtle boundaries, and holistic nodes that demand macro-schema construction.",
+};
+
+function pedagogyPromptLines(options: ArchitectPromptOptions): string[] {
+  const pedagogy = options.pedagogy ?? options.settings?.pedagogy ?? options.existingPath?.pedagogy ?? null;
+  if (pedagogy === null) {
+    return [
+      "No pedagogy profile is configured; use the framework defaults for path design.",
+    ];
+  }
+  const lines = [
+    `Pedagogy profile: ${pedagogy.profile} — ${PEDAGOGY_PROFILE_GUIDE[pedagogy.profile]}`,
+    `Target depth: ${pedagogy.targetDepth} — ${DEPTH_GUIDE[pedagogy.targetDepth]}`,
+  ];
+  if (pedagogy.familiarityHint) {
+    lines.push(`Learner familiarity: ${pedagogy.familiarityHint}`);
+  }
+  lines.push("Apply this profile and depth when choosing node types, artifact recommendations, and checkpoint difficulty. Do not mention the profile name to the learner; let it shape your design silently.");
+  return lines;
+}
+
 const refinementLines = (path: LearningPath): string => {
   const nodes = path.modules.flatMap((module) => module.nodes);
   const present = NODE_TYPES.filter((type) => nodes.some((node) => node.type === type));
@@ -140,6 +176,8 @@ export interface ArchitectPromptOptions {
   readonly existingPath?: LearningPath | null;
   /** Plugin artifact defaults, if settings have already been read. */
   readonly settings?: PluginSettings | null;
+  /** Path-level pedagogy override; absent uses the plugin default. */
+  readonly pedagogy?: PedagogySettings | null;
 }
 
 /** The Path Architect system prompt: grounding, taxonomy, pedagogy and hard exclusions. */
@@ -171,6 +209,11 @@ export function buildArchitectSystemPrompt(options: ArchitectPromptOptions = {})
       "Use it when designing a new path or refining an existing one to discover what the learner already knows, avoid re-teaching mastered material, and identify prerequisite gaps.",
       "Graph presence is not mastery: treat results as hints to verify with the learner, not facts. A proposition in the graph means it was discussed, not that it was understood.",
       "When prior learning covers a topic, you may compress or skip baseline coverage and focus on gaps. When you find gaps, ensure prerequisite nodes exist before dependent ones.",
+    ].join("\n"),
+
+    [
+      "## Pedagogy profile and target depth",
+      ...pedagogyPromptLines(options),
     ].join("\n"),
 
     [

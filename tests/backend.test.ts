@@ -1017,3 +1017,144 @@ test("get_learning_path lists node-linked workspace items by title, read through
   assert.equal(chunk.details.text, "# A paper\n\nNode-linked document text.");
   assert.equal(chunk.details.nextOffset, null);
 });
+
+test("path.suggestWatchpoints searches the graph and creates advisory suggestions", async (t) => {
+  const graphNodes: GraphNode[] = [
+    {
+      id: "n_eigen",
+      name: "Eigenvalues",
+      statement: "An eigenvalue is a scalar that stretches a vector without changing its direction.",
+      aliases: ["characteristic value"],
+      createdAt: "2026-01-01T00:00:00.000Z",
+      provenance: [{ chatId: "chat_math", messageId: "msg_1" }],
+    },
+  ];
+
+  const h = createHost({ graph: () => graphNodes });
+  t.after(() => h.close());
+  await createConversation(h);
+
+  // Save a path with a node whose title/goal matches the graph proposition.
+  const path = rawPath();
+  path.modules[0].nodes[0].title = "Eigenvalue decomposition";
+  path.modules[0].nodes[0].goal = "Understand eigenvalues and eigenvectors from first principles.";
+  const saved = await h.runTool<ToolResult>("save_learning_path", path);
+  assert.equal(saved.isError, undefined);
+  const pathId = saved.details.pathId;
+
+  const pathResult = await h.call<{ path: { modules: { nodes: { id: string }[] }[] } }>(
+    "paths.get",
+    { id: pathId },
+  );
+  const firstNode = pathResult.path.modules[0]?.nodes[0];
+  assert.ok(firstNode);
+  const nodeId = firstNode.id;
+
+  // Suggest watchpoints — should find the eigenvalue proposition.
+  const result = await h.call<{
+    suggestions: { id: string; propositionId: string; statement: string; status: string }[];
+    changed: boolean;
+    message?: string;
+  }>("path.suggestWatchpoints", { pathId, nodeId });
+
+  assert.equal(result.changed, true);
+  assert.ok(result.suggestions.length > 0);
+  const firstSug = result.suggestions[0];
+  assert.ok(firstSug);
+  assert.equal(firstSug.status, "pending");
+  assert.equal(firstSug.propositionId, "n_eigen");
+
+  // Calling again should not duplicate — already suggested.
+  const again = await h.call<{ changed: boolean; message?: string }>(
+    "path.suggestWatchpoints",
+    { pathId, nodeId },
+  );
+  assert.equal(again.changed, false);
+});
+
+test("path.resolveWatchpoint accepts or dismisses suggestions", async (t) => {
+  const graphNodes: GraphNode[] = [
+    {
+      id: "n_eigen",
+      name: "Eigenvalues",
+      statement: "An eigenvalue is a scalar that stretches a vector without changing its direction.",
+      aliases: [],
+      createdAt: "2026-01-01T00:00:00.000Z",
+      provenance: [{ chatId: "chat_math", messageId: "msg_1" }],
+    },
+  ];
+
+  const h = createHost({ graph: () => graphNodes });
+  t.after(() => h.close());
+  await createConversation(h);
+
+  const path = rawPath();
+  path.modules[0].nodes[0].title = "Eigenvalue decomposition";
+  path.modules[0].nodes[0].goal = "Understand eigenvalues and eigenvectors.";
+  const saved = await h.runTool<ToolResult>("save_learning_path", path);
+  const pathId = saved.details.pathId;
+  const pathResult = await h.call<{ path: { modules: { nodes: { id: string }[] }[] } }>(
+    "paths.get",
+    { id: pathId },
+  );
+  const firstNode = pathResult.path.modules[0]?.nodes[0];
+  assert.ok(firstNode);
+  const nodeId = firstNode.id;
+
+  // Create a suggestion.
+  const sugResult = await h.call<{
+    suggestions: { id: string; status: string }[];
+    changed: boolean;
+  }>("path.suggestWatchpoints", { pathId, nodeId });
+  assert.equal(sugResult.changed, true);
+  assert.ok(sugResult.suggestions.length > 0);
+  const firstSuggestion = sugResult.suggestions[0];
+  assert.ok(firstSuggestion);
+  const suggestionId = firstSuggestion.id;
+
+  // Accept the suggestion — should create an error entry.
+  const accepted = await h.call<{
+    suggestion: { status: string; resolvedAt?: string };
+    errorEntry: { id: string; category: string; summary: string } | null;
+    changed: boolean;
+  }>("path.resolveWatchpoint", { pathId, nodeId, suggestionId, action: "accept" });
+
+  assert.equal(accepted.changed, true);
+  assert.equal(accepted.suggestion.status, "accepted");
+  assert.ok(accepted.suggestion.resolvedAt);
+  const errorEntry = accepted.errorEntry;
+  assert.ok(errorEntry);
+  assert.equal(errorEntry.category, "cue_failure");
+  assert.match(errorEntry.summary, /Graph-suggested watchpoint/);
+
+  // Accepting again is idempotent.
+  const again = await h.call<{ changed: boolean }>(
+    "path.resolveWatchpoint",
+    { pathId, nodeId, suggestionId, action: "accept" },
+  );
+  assert.equal(again.changed, false);
+});
+
+test("path.suggestWatchpoints handles empty graph gracefully", async (t) => {
+  const h = createHost({ graph: () => [] });
+  t.after(() => h.close());
+  await createConversation(h);
+
+  const saved = await h.runTool<ToolResult>("save_learning_path", rawPath());
+  const pathId = saved.details.pathId;
+  const pathResult = await h.call<{ path: { modules: { nodes: { id: string }[] }[] } }>(
+    "paths.get",
+    { id: pathId },
+  );
+  const firstNode = pathResult.path.modules[0]?.nodes[0];
+  assert.ok(firstNode);
+  const nodeId = firstNode.id;
+
+  const result = await h.call<{ changed: boolean; message?: string; suggestions: unknown[] }>(
+    "path.suggestWatchpoints",
+    { pathId, nodeId },
+  );
+  assert.equal(result.changed, false);
+  assert.match(result.message ?? "", /empty or unavailable/);
+  assert.deepEqual(result.suggestions, []);
+});

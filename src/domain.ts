@@ -251,6 +251,8 @@ export interface PathNode {
   readonly childSessions: readonly ChildSessionLink[];
   readonly errors: readonly ErrorEntry[];
   readonly pivotSuggestions: readonly PivotSuggestion[];
+  /** Graph-derived watchpoint suggestions; advisory only, learner accepts or dismisses. */
+  readonly watchpointSuggestions?: readonly WatchpointSuggestion[];
 }
 
 export interface PathModule {
@@ -278,6 +280,8 @@ export interface LearningPath {
   readonly folder?: string;
   /** Architect conversation that created/refines this path. */
   readonly architectChatId?: string | null;
+  /** Path-level pedagogy override; absent inherits the plugin default. */
+  readonly pedagogy?: PedagogySettings;
 }
 
 /** Architect model preference: follow the host strong slot or override explicitly. */
@@ -291,6 +295,45 @@ export interface ArchitectPreferences {
 /** Authority granted to delegated OpenCode ACP sessions. */
 export const OPENCODE_PERMISSION_MODES = ["full", "workspace", "read_only"] as const;
 export type OpenCodePermissionMode = (typeof OPENCODE_PERMISSION_MODES)[number];
+
+/** Domain pedagogy profiles that shape how the Architect designs paths and
+ * how child sessions teach. Each profile encodes a different epistemic stance
+ * toward the domain. */
+export const PEDAGOGY_PROFILES = [
+  "default",
+  "axiomatic",
+  "model_conditional",
+  "mechanistic",
+  "applied_quant",
+] as const;
+export type PedagogyProfile = (typeof PEDAGOGY_PROFILES)[number];
+
+/** Target mastery depth for a path. L2 = familiar, L3 = working, L4 = fluent,
+ * L5 = expert. Shapes how deeply the Architect designs nodes and how child
+ * sessions pitch their teaching. */
+export const TARGET_DEPTHS = ["L2", "L3", "L4", "L5"] as const;
+export type TargetDepth = (typeof TARGET_DEPTHS)[number];
+
+/** Pedagogy configuration for a path or the plugin globally. */
+export interface PedagogySettings {
+  readonly profile: PedagogyProfile;
+  readonly targetDepth: TargetDepth;
+  /** Optional familiarity calibration hint (e.g. "some calculus, no proof experience"). */
+  readonly familiarityHint?: string;
+}
+
+/** A graph-derived watchpoint suggestion: a proposition from the knowledge
+ * graph that may be relevant to a node. Advisory only — the learner accepts
+ * or dismisses it. */
+export interface WatchpointSuggestion {
+  readonly id: string;
+  readonly propositionId: string;
+  readonly statement: string;
+  readonly rationale: string;
+  readonly status: "pending" | "accepted" | "dismissed";
+  readonly createdAt: string;
+  readonly resolvedAt?: string;
+}
 
 /** Configuration for delegating complex tasks to `opencode acp`. */
 export interface OpenCodeAcpSettings {
@@ -319,6 +362,8 @@ export interface PluginSettings {
   readonly mapRevisitEnabled?: boolean;
   /** Experimental OpenCode ACP delegation for complex research, URLs, and code execution. */
   readonly opencodeAcp?: OpenCodeAcpSettings;
+  /** Pedagogy profile and target depth for path design and child sessions. */
+  readonly pedagogy?: PedagogySettings;
 }
 
 export interface ValidationIssue {
@@ -627,6 +672,41 @@ function readPivotSuggestion(value: unknown, path: string): PivotSuggestion {
   };
 }
 
+const WATCHPOINT_SUGGESTION_STATUSES = ["pending", "accepted", "dismissed"] as const;
+
+function readWatchpointSuggestion(value: unknown, path: string): WatchpointSuggestion {
+  const record = readObject(value, path);
+  const status = readEnum(record.status, WATCHPOINT_SUGGESTION_STATUSES, `${path}.status`);
+  const resolvedAt = readOptionalString(record.resolvedAt, `${path}.resolvedAt`, { max: 32 });
+  if (resolvedAt !== undefined) readTimestamp(resolvedAt, `${path}.resolvedAt`);
+  if (status === "pending" && resolvedAt !== undefined) {
+    fail(path, "a pending watchpoint suggestion must not carry resolvedAt");
+  }
+  if (status !== "pending" && resolvedAt === undefined) {
+    fail(path, `a ${status} watchpoint suggestion needs resolvedAt`);
+  }
+  return {
+    id: readId(record.id, `${path}.id`),
+    propositionId: readString(record.propositionId, `${path}.propositionId`, { max: 128 }),
+    statement: readString(record.statement, `${path}.statement`, { max: 600 }),
+    rationale: readString(record.rationale, `${path}.rationale`, { max: 500 }),
+    status,
+    createdAt: readTimestamp(record.createdAt, `${path}.createdAt`),
+    ...(resolvedAt === undefined ? {} : { resolvedAt }),
+  };
+}
+
+function readPedagogySettings(value: unknown, path: string): PedagogySettings {
+  const record = readObject(value, path);
+  return {
+    profile: readEnum(record.profile, PEDAGOGY_PROFILES, `${path}.profile`),
+    targetDepth: readEnum(record.targetDepth, TARGET_DEPTHS, `${path}.targetDepth`),
+    ...(record.familiarityHint === undefined
+      ? {}
+      : { familiarityHint: readString(record.familiarityHint, `${path}.familiarityHint`, { max: 500 }) }),
+  };
+}
+
 function readPathNode(value: unknown, path: string): PathNode {
   const record = readObject(value, path);
   return {
@@ -668,6 +748,13 @@ function readPathNode(value: unknown, path: string): PathNode {
     pivotSuggestions: readArray(record.pivotSuggestions, `${path}.pivotSuggestions`).map(
       (entry, index) => readPivotSuggestion(entry, `${path}.pivotSuggestions[${index}]`),
     ),
+    ...(record.watchpointSuggestions === undefined
+      ? {}
+      : {
+          watchpointSuggestions: readArray(record.watchpointSuggestions, `${path}.watchpointSuggestions`).map(
+            (entry, index) => readWatchpointSuggestion(entry, `${path}.watchpointSuggestions[${index}]`),
+          ),
+        }),
   };
 }
 
@@ -736,6 +823,9 @@ function readLearningPathValue(value: unknown): LearningPath {
     ...(record.folder === undefined
       ? {}
       : { folder: parsePathFolder(record.folder, `${path}.folder`) }),
+    ...(record.pedagogy === undefined
+      ? {}
+      : { pedagogy: readPedagogySettings(record.pedagogy, `${path}.pedagogy`) }),
   };
   assertPathGraph(parsed);
   return parsed;
@@ -817,12 +907,16 @@ function readPluginSettingsValue(value: unknown): PluginSettings {
   const opencodeAcp = record.opencodeAcp === undefined
     ? undefined
     : readOpenCodeAcpSettings(record.opencodeAcp, `${path}.opencodeAcp`);
+  const pedagogy = record.pedagogy === undefined
+    ? undefined
+    : readPedagogySettings(record.pedagogy, `${path}.pedagogy`);
   return {
     artifactDefaults,
     ...(architect === undefined ? {} : { architect }),
     ...(graphContextEnabled === undefined ? {} : { graphContextEnabled }),
     ...(mapRevisitEnabled === undefined ? {} : { mapRevisitEnabled }),
     ...(opencodeAcp === undefined ? {} : { opencodeAcp }),
+    ...(pedagogy === undefined ? {} : { pedagogy }),
   };
 }
 
