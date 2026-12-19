@@ -25,6 +25,8 @@ import type {
 import {
   ARTIFACT_CATALOG,
   NODE_TYPES,
+  PEDAGOGY_PROFILES,
+  TARGET_DEPTHS,
   artifactCatalogEntry,
   defaultArtifactFor,
   recommendedArtifactsFor,
@@ -35,7 +37,10 @@ import type {
   NodeType,
   OpenCodeAcpSettings,
   OpenCodePermissionMode,
+  PedagogyProfile,
+  PedagogySettings,
   PluginSettings,
+  TargetDepth,
   ThinkingLevelName,
 } from "./domain.ts";
 import { EVENT_PATHS_CHANGED, EVENT_SETTINGS_CHANGED } from "./topics.ts";
@@ -176,6 +181,16 @@ export function mountSettingsPage(
   const opencodeFieldsHost = element(document, "div", "lp-opencode-fields");
   opencodeSection.append(opencodeRowsHost, opencodeFieldsHost);
 
+  const pedagogySection = section(
+    document,
+    root,
+    "Pedagogy profile & target depth",
+    "Shapes how the Architect designs paths and how child sessions pitch their teaching. The profile is applied silently — it influences design decisions without being mentioned to the learner.",
+  );
+  const pedagogyRowsHost = element(document, "div", "lp-settings-rows");
+  const pedagogyFieldsHost = element(document, "div", "lp-pedagogy-fields");
+  pedagogySection.append(pedagogyRowsHost, pedagogyFieldsHost);
+
   const architectSection = section(
     document,
     root,
@@ -206,6 +221,9 @@ export function mountSettingsPage(
   let opencodeRows: PluginWidgetHandle<PluginSettingsSchema> | null = null;
   let opencodeSaving = false;
   let opencodeHandles: PluginWidgetHandle<unknown>[] = [];
+  let pedagogyRows: PluginWidgetHandle<PluginSettingsSchema> | null = null;
+  let pedagogySaving = false;
+  let pedagogyHandles: PluginWidgetHandle<unknown>[] = [];
   let probeStatusText: string | null = null;
   let probeStatusKind: "info" | "error" = "info";
   let probedModels: readonly { readonly value: string; readonly name: string }[] = [];
@@ -229,6 +247,12 @@ export function mountSettingsPage(
     for (const handle of opencodeHandles.reverse()) handle.dispose();
     opencodeHandles = [];
     opencodeFieldsHost.replaceChildren();
+  }
+
+  function clearPedagogyFields(): void {
+    for (const handle of pedagogyHandles.reverse()) handle.dispose();
+    pedagogyHandles = [];
+    pedagogyFieldsHost.replaceChildren();
   }
 
   function clearArchitect(): void {
@@ -577,6 +601,96 @@ export function mountSettingsPage(
     );
   }
 
+  function currentPedagogy(): PedagogySettings {
+    return settings.pedagogy ?? { profile: "default", targetDepth: "L3" };
+  }
+
+  async function savePedagogy(next: PedagogySettings): Promise<void> {
+    if (pedagogySaving) return;
+    pedagogySaving = true;
+    renderPedagogySection();
+    try {
+      await saveSettings({ ...settings, pedagogy: next });
+    } finally {
+      pedagogySaving = false;
+      renderPedagogySection();
+    }
+  }
+
+  async function updatePedagogy(patch: Partial<PedagogySettings>): Promise<void> {
+    await savePedagogy({ ...currentPedagogy(), ...patch });
+  }
+
+  const PEDAGOGY_PROFILE_LABELS: Record<PedagogyProfile, string> = {
+    default: "Default — framework recommendations",
+    axiomatic: "Axiomatic — first principles, deductive from definitions",
+    model_conditional: "Model-conditional — when models apply and break",
+    mechanistic: "Mechanistic — step-by-step how things work",
+    applied_quant: "Applied-quant — quantitative problems, real applications",
+  };
+
+  const TARGET_DEPTH_LABELS: Record<TargetDepth, string> = {
+    L2: "L2 — Familiar (recognize and follow along)",
+    L3: "L3 — Working (use with support)",
+    L4: "L4 — Fluent (work independently)",
+    L5: "L5 — Expert (synthesize and extend)",
+  };
+
+  function renderPedagogySection(): void {
+    if (disposed || signal.aborted) return;
+    const pedagogy = currentPedagogy();
+    const rows: PluginSettingsRow[] = [
+      {
+        key: "pedagogy-profile",
+        type: "dropdown",
+        label: "Pedagogy profile",
+        description: "The epistemic stance the Architect uses when designing paths and choosing node types.",
+        value: pedagogy.profile,
+        disabled: pedagogySaving,
+        options: PEDAGOGY_PROFILES.map((profile) => ({
+          value: profile,
+          label: PEDAGOGY_PROFILE_LABELS[profile],
+        })),
+        onChange: (value: string) => updatePedagogy({ profile: value as PedagogyProfile }),
+      },
+      {
+        key: "pedagogy-depth",
+        type: "dropdown",
+        label: "Target depth",
+        description: "How deeply the Architect designs nodes and how child sessions pitch their teaching.",
+        value: pedagogy.targetDepth,
+        disabled: pedagogySaving,
+        options: TARGET_DEPTHS.map((depth) => ({
+          value: depth,
+          label: TARGET_DEPTH_LABELS[depth],
+        })),
+        onChange: (value: string) => updatePedagogy({ targetDepth: value as TargetDepth }),
+      },
+    ];
+    if (pedagogyRows) pedagogyRows.update({ rows });
+    else pedagogyRows = ctx.ui.mountSettingsRows(pedagogyRowsHost, { rows }, { signal });
+
+    clearPedagogyFields();
+
+    const familiarityField = element(document, "label", "lp-field");
+    familiarityField.append(element(document, "span", "lp-field-label", "Familiarity hint (optional)"));
+    const familiarityInput = element(document, "input", "lp-input");
+    familiarityInput.type = "text";
+    familiarityInput.placeholder = "e.g. some calculus, no proof experience";
+    familiarityInput.value = pedagogy.familiarityHint ?? "";
+    familiarityInput.maxLength = 500;
+    familiarityInput.setAttribute("aria-label", "Learner familiarity hint");
+    familiarityInput.addEventListener("change", () => {
+      if (disposed || signal.aborted) return;
+      const trimmed = familiarityInput.value.trim();
+      void updatePedagogy({
+        familiarityHint: trimmed === "" ? undefined : trimmed,
+      });
+    });
+    familiarityField.append(familiarityInput);
+    pedagogyFieldsHost.append(familiarityField);
+  }
+
   function preferences(): ArchitectPreferences {
     return overrideDraft ?? settings.architect ?? { followHostSlot: true };
   }
@@ -911,6 +1025,7 @@ export function mountSettingsPage(
       renderGraphRows();
       renderMapRows();
       renderOpencodeSection();
+      renderPedagogySection();
       renderArchitect();
       return false;
     }
@@ -926,6 +1041,7 @@ export function mountSettingsPage(
     renderGraphRows();
     renderMapRows();
     renderOpencodeSection();
+    renderPedagogySection();
     renderArchitect();
   }
 
@@ -945,6 +1061,7 @@ export function mountSettingsPage(
       renderGraphRows();
       renderMapRows();
       renderOpencodeSection();
+      renderPedagogySection();
       renderArchitect();
       renderPaths();
       setStatus(null);
@@ -976,6 +1093,7 @@ export function mountSettingsPage(
     for (const handle of dialogs.reverse()) handle.dispose();
     dialogs.length = 0;
     clearOpencodeFields();
+    clearPedagogyFields();
     clearArchitect();
     clearPaths();
     artifactRows?.dispose();
@@ -986,6 +1104,8 @@ export function mountSettingsPage(
     mapRows = null;
     opencodeRows?.dispose();
     opencodeRows = null;
+    pedagogyRows?.dispose();
+    pedagogyRows = null;
     root.remove();
   };
 }

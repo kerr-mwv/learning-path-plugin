@@ -1417,6 +1417,67 @@ details.lp-chat-reasoning > summary {
   color: var(--destructive, #ef4444);
 }
 
+/* Graph watchpoint suggestions ---------------------------------------------- */
+
+.lp-watchpoint-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.lp-watchpoint-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lp-watchpoint-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px 8px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--muted, rgba(127, 127, 127, 0.08));
+  border-left: 3px solid var(--chart-4, #f59e0b);
+}
+
+.lp-watchpoint-item.lp-watchpoint-done {
+  border-left-color: var(--muted, rgba(127, 127, 127, 0.3));
+  opacity: 0.7;
+}
+
+.lp-watchpoint-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.lp-watchpoint-statement {
+  margin: 0;
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
+}
+
+.lp-watchpoint-rationale {
+  margin: 0;
+  font-size: 0.75rem;
+}
+
+.lp-watchpoint-row-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
 .lp-session-dialog {
   display: flex;
   flex-direction: column;

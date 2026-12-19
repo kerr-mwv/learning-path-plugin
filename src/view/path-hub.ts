@@ -348,6 +348,12 @@ export function mountPathHub(
     discussPivot(pivot, node) {
       return discussPivot(pivot, node);
     },
+    suggestWatchpoints() {
+      return suggestWatchpoints();
+    },
+    resolveWatchpoint(suggestionId, action) {
+      return resolveWatchpoint(suggestionId, action);
+    },
   });
 
   const workspacePane = createWorkspacePane(ctx, workspaceBody, signal, {
@@ -1307,6 +1313,40 @@ export function mountPathHub(
       if (disposed || signal.aborted) return;
     }
     await pane.discuss(pivotDiscussionPrompt(pivot, node));
+  }
+
+  async function suggestWatchpoints(): Promise<void> {
+    if (disposed || signal.aborted || !path || !selectedNodeId) return;
+    try {
+      const result = await ctx.call<{
+        path: LearningPath;
+        suggestions: readonly { id: string }[];
+        changed: boolean;
+        message?: string;
+      }>("path.suggestWatchpoints", { pathId: path.id, nodeId: selectedNodeId });
+      if (disposed || signal.aborted) return;
+      path = result.path;
+      showError(result.changed ? null : (result.message ?? "No new suggestions found."));
+      renderAll();
+    } catch (problem) {
+      if (!disposed && !signal.aborted) showError(`Could not suggest watchpoints: ${describeError(problem)}`);
+    }
+  }
+
+  async function resolveWatchpoint(suggestionId: string, action: "accept" | "dismiss"): Promise<void> {
+    if (disposed || signal.aborted || !path || !selectedNodeId) return;
+    try {
+      const result = await ctx.call<{ path: LearningPath; changed: boolean }>(
+        "path.resolveWatchpoint",
+        { pathId: path.id, nodeId: selectedNodeId, suggestionId, action },
+      );
+      if (disposed || signal.aborted) return;
+      path = result.path;
+      showError(null);
+      renderAll();
+    } catch (problem) {
+      if (!disposed && !signal.aborted) showError(`Could not ${action} the suggestion: ${describeError(problem)}`);
+    }
   }
 
   async function startChildSession(

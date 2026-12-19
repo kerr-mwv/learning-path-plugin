@@ -23,6 +23,7 @@ import type {
   PathNode,
   PivotSuggestion,
   ProgressionState,
+  WatchpointSuggestion,
 } from "../domain.ts";
 import type { ChildSessionKind } from "../domain.ts";
 import type { SessionStatus } from "../session-types.ts";
@@ -69,6 +70,10 @@ export interface NodeInspectorOptions {
   decidePivot(pivotId: string, decision: PivotDecision): void | Promise<void>;
   /** Hand a pivot diagnosis to the Architect for discussion. */
   discussPivot(pivot: PivotSuggestion, node: PathNode): void | Promise<void>;
+  /** Search the knowledge graph and create watchpoint suggestions for this node. */
+  suggestWatchpoints(): void | Promise<void>;
+  /** Accept or dismiss one graph-derived watchpoint suggestion. */
+  resolveWatchpoint(suggestionId: string, action: "accept" | "dismiss"): void | Promise<void>;
 }
 
 export interface NodeInspectorUiState {
@@ -354,6 +359,84 @@ export function createNodeInspector(
     const errors = section("Error watchpoints");
     errors.append(errorContainer);
     errorLedger.render(path, node);
+
+    const watchpoints = section("Graph watchpoint suggestions");
+    const suggestions = node.watchpointSuggestions ?? [];
+    const pending = suggestions.filter((s) => s.status === "pending");
+    const resolved = suggestions.filter((s) => s.status !== "pending");
+
+    const suggestRow = element(document, "div", "lp-watchpoint-actions");
+    button(
+      suggestRow,
+      "Suggest from graph",
+      () => {
+        void options.suggestWatchpoints();
+      },
+      {
+        variant: "outline",
+        size: "xs",
+        title: "Search the knowledge graph for related prior learning",
+      },
+    );
+    watchpoints.append(suggestRow);
+
+    if (pending.length === 0 && resolved.length === 0) {
+      watchpoints.append(
+        element(
+          document,
+          "p",
+          "lp-muted",
+          "No suggestions yet. Search the knowledge graph for prior learning related to this node.",
+        ),
+      );
+    }
+
+    if (pending.length > 0) {
+      const list = element(document, "ul", "lp-watchpoint-list");
+      for (const suggestion of pending) {
+        const item = element(document, "li", "lp-watchpoint-item");
+        item.dataset.suggestionId = suggestion.id;
+        const info = element(document, "div", "lp-watchpoint-info");
+        info.append(element(document, "p", "lp-watchpoint-statement", suggestion.statement));
+        info.append(element(document, "p", "lp-muted lp-watchpoint-rationale", suggestion.rationale));
+        item.append(info);
+        const actions = element(document, "div", "lp-watchpoint-row-actions");
+        item.append(actions);
+        button(
+          actions,
+          "Accept",
+          () => {
+            void options.resolveWatchpoint(suggestion.id, "accept");
+          },
+          { variant: "outline", size: "xs", title: "Add as a cue_failure watchpoint" },
+        );
+        button(
+          actions,
+          "Dismiss",
+          () => {
+            void options.resolveWatchpoint(suggestion.id, "dismiss");
+          },
+          { variant: "ghost", size: "xs", title: "Dismiss this suggestion" },
+        );
+        list.append(item);
+      }
+      watchpoints.append(list);
+    }
+
+    if (resolved.length > 0) {
+      const resolvedList = element(document, "ul", "lp-watchpoint-list lp-watchpoint-resolved");
+      for (const suggestion of resolved) {
+        const item = element(document, "li", "lp-watchpoint-item lp-watchpoint-done");
+        item.dataset.suggestionId = suggestion.id;
+        const info = element(document, "div", "lp-watchpoint-info");
+        info.append(element(document, "p", "lp-watchpoint-statement", suggestion.statement));
+        const statusLabel = suggestion.status === "accepted" ? "Accepted" : "Dismissed";
+        info.append(element(document, "p", "lp-muted", statusLabel));
+        item.append(info);
+        resolvedList.append(item);
+      }
+      watchpoints.append(resolvedList);
+    }
 
     const chats = section("Child chats");
     const chatActions = element(document, "div", "lp-chat-actions");
