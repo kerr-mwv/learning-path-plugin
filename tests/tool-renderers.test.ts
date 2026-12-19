@@ -7,7 +7,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { PluginToolRenderProps } from "learnharness-plugin-api";
 import { registerLearningPathToolRenderers } from "../src/view/tool-renderers.ts";
-import { GRAPH_SEARCH_TOOL_NAME, LEARNING_PATH_TOOL_NAMES } from "../src/tool-names.ts";
+import {
+  GRAPH_SEARCH_TOOL_NAME,
+  LEARNING_PATH_PRACTICE_TOOL_NAMES,
+  LEARNING_PATH_PRACTICE_UPDATE_TOOL_NAME,
+  LEARNING_PATH_TOOL_NAMES,
+  OPENCODE_CHILD_TOOL_NAME,
+} from "../src/tool-names.ts";
 import { createViewFixture } from "./view-host.ts";
 
 function props(
@@ -30,7 +36,13 @@ test("registers a compact renderer for every learning_path tool", () => {
     const dispose = registerLearningPathToolRenderers(fixture.context);
     assert.deepEqual(
       [...fixture.toolRenderers.keys()].sort(),
-      [...LEARNING_PATH_TOOL_NAMES, GRAPH_SEARCH_TOOL_NAME].sort(),
+      [
+        ...LEARNING_PATH_TOOL_NAMES,
+        ...LEARNING_PATH_PRACTICE_TOOL_NAMES,
+        LEARNING_PATH_PRACTICE_UPDATE_TOOL_NAME,
+        GRAPH_SEARCH_TOOL_NAME,
+        OPENCODE_CHILD_TOOL_NAME,
+      ].sort(),
     );
     dispose();
     assert.equal(fixture.toolRenderers.size, 0);

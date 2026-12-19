@@ -25,7 +25,7 @@ import { mountSettingsPage } from "../src/settings.ts";
 import { SETTINGS_FILE } from "../src/store.ts";
 import { makePath } from "./fixtures.ts";
 import { createHost } from "./host.ts";
-import { createViewFixture, selectRoadmapCard } from "./view-host.ts";
+import { createViewFixture, openFirstPath, selectRoadmapCard } from "./view-host.ts";
 import type { ViewFixture } from "./view-host.ts";
 
 const project = fileURLToPath(new URL("../", import.meta.url));
@@ -238,6 +238,7 @@ test("dialogs and menus defer Escape and focus to the host and close without sid
 
   mountPathHub(fixture.context, fixture.root, fixture.context.signal);
   await flushAll(fixture);
+  await openFirstPath(fixture);
   selectRoadmapCard(fixture.root, "n-concept");
   await flushAll(fixture);
 
@@ -259,13 +260,13 @@ test("dialogs and menus defer Escape and focus to the host and close without sid
   );
 
   // An anchored menu: accessible label, stable item keys, no plugin keyboard work.
-  await buttonRecord(fixture, "Actions").props.onClick();
+  await buttonRecord(fixture, "Export").props.onClick();
   const menu = fixture.find("openMenu");
   const props = menu.props as PluginMenuProps;
-  assert.equal(props.label, "Session actions for First teaching chat");
+  assert.equal(props.label, "Export learning path");
   assert.deepEqual(
     props.items.map((item) => item.key),
-    ["open", "unlink"],
+    ["export-json", "export-markdown"],
   );
   assert.equal(menu.signal, fixture.context.signal);
 

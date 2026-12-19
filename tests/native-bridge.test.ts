@@ -17,7 +17,7 @@ import { ITEM_ID_2, ITEM_ID_3, ITEM_ID_4, makeItem, makePath, AT } from "./fixtu
 import { createHost } from "./host.ts";
 import type { TestHost } from "./host.ts";
 import { NATIVE_BRIDGE_INSTRUCTIONS } from "../src/native-bridge.ts";
-import { LEARNING_PATH_TOOL_NAMES } from "../src/tool-names.ts";
+import { LEARNING_PATH_PRACTICE_TOOL_NAMES, LEARNING_PATH_PRACTICE_UPDATE_TOOL_NAME, LEARNING_PATH_TOOL_NAMES } from "../src/tool-names.ts";
 
 function chat(id: string, kind: "teach" | "practice" = "teach", title = id): ChatRecord {
   return {
@@ -102,13 +102,13 @@ test("instructions exist, and native tools are injected only for linked chats of
     const teaching = host.nativeTools("chat-1", "teacher");
     assert.deepEqual(
       teaching.map((tool) => tool.name),
-      [...LEARNING_PATH_TOOL_NAMES],
+      [...LEARNING_PATH_TOOL_NAMES, ...LEARNING_PATH_PRACTICE_TOOL_NAMES],
     );
-    assert.equal(host.nativeTools("chat-1", "prober").length, 6);
+    assert.equal(host.nativeTools("chat-1", "prober").length, 8);
     assert.deepEqual(host.nativeTools("chat-1", "practice"), [], "teaching chats do not feed practice");
 
     const practice = host.nativeTools("chat-practice", "practice");
-    assert.equal(practice.length, 6);
+    assert.equal(practice.length, 9);
     assert.deepEqual(host.nativeTools("chat-practice", "teacher"), []);
   } finally {
     close(host, directory);
@@ -175,7 +175,7 @@ test("map revisit guidance reaches only enabled relational-map teaching briefs a
 test("deleted native chats stop injection even while the plugin link remains", async () => {
   const { host, directory } = hostWithPath([chat("chat-1")]);
   try {
-    assert.equal(host.nativeTools("chat-1", "teacher").length, 6);
+    assert.equal(host.nativeTools("chat-1", "teacher").length, 8);
     // Keep a turn's tools alive, then delete the host-owned chat.
     const tools = host.nativeTools("chat-1", "teacher");
     assert.equal(host.removeChat("chat-1"), true);
@@ -336,7 +336,7 @@ test("enabled graph context reaches teacher/practice tool briefs and search, nev
     assert.equal(result.isError, false);
     assert.deepEqual(result.details.propositions, [{ id: "prior", statement: proposition.statement }]);
     assert.match(result.text, /never state a connection before the learner has tried/);
-    assert.equal(host.nativeTools("chat-1", "prober").length, 6);
+    assert.equal(host.nativeTools("chat-1", "prober").length, 8);
     const prober = await runTool(host.nativeTools("chat-1", "prober"), "learning_path_get_brief", {});
     assert.equal(prober.text, offBrief.text);
     assert.deepEqual(host.nativeTools("unlinked", "teacher"), []);
@@ -362,7 +362,7 @@ test("graph context safely falls back and stale tools cannot read after disablin
     const baseline = await runTool(baseTools, "learning_path_get_brief", {});
     await host.call("settings.save", { artifactDefaults: {}, graphContextEnabled: true });
     const tools = host.nativeTools("chat-1", "teacher");
-    assert.equal(tools.length, 7);
+    assert.equal(tools.length, 9);
     for (const fallback of ["empty", "throw", "missing"] as const) {
       mode = fallback;
       assert.deepEqual(host.nativeTools("chat-1", "teacher").map(t => t.name), baseTools.map(t => t.name));
@@ -498,7 +498,7 @@ test("the workspace read tool serves bounded UTF-16 windows and the brief lists 
     const tools = host.nativeTools("chat-skill", "practice");
     assert.deepEqual(
       tools.map((tool) => tool.name),
-      [...LEARNING_PATH_TOOL_NAMES],
+      [...LEARNING_PATH_TOOL_NAMES, ...LEARNING_PATH_PRACTICE_TOOL_NAMES, LEARNING_PATH_PRACTICE_UPDATE_TOOL_NAME],
       "the read tool ships with the standard linked-session loadout",
     );
 

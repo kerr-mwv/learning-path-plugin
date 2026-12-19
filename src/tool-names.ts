@@ -12,7 +12,22 @@ export const LEARNING_PATH_TOOL_NAMES = [
   "learning_path_save_artifact",
 ] as const;
 
+/** Structured practice tools available to every linked tutor turn. */
+export const LEARNING_PATH_PRACTICE_TOOL_NAMES = [
+  "learning_path_list_practice_sets",
+  "learning_path_read_practice_problem",
+] as const;
+
+/** State writes are limited to linked practice sessions. */
+export const LEARNING_PATH_PRACTICE_UPDATE_TOOL_NAME = "learning_path_update_practice_problem";
+
 export const GRAPH_SEARCH_TOOL_NAME = "learning_path_search_graph";
+
+export const OPENCODE_ARCHITECT_TOOL_NAME = "opencode_delegate";
+
+export const OPENCODE_CHILD_TOOL_NAME = "learning_path_opencode_delegate";
+
+export const COURSE_SCRAPE_ARCHITECT_TOOL_NAME = "start_course_scrape";
 
 /** Pivots proposed from a child session are limited to surgical repairs. */
 export const CHILD_PIVOT_TYPES = ["bridge", "contrast", "skill"] as const;

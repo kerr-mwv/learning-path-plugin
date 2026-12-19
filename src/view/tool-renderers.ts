@@ -6,7 +6,13 @@
  * falls back to readable text rather than model HTML.
  */
 import type { PluginFrontendContext, PluginToolRenderer, PluginToolRenderProps } from "learnharness-plugin-api";
-import { GRAPH_SEARCH_TOOL_NAME, LEARNING_PATH_TOOL_NAMES } from "../tool-names.ts";
+import {
+  GRAPH_SEARCH_TOOL_NAME,
+  LEARNING_PATH_PRACTICE_TOOL_NAMES,
+  LEARNING_PATH_PRACTICE_UPDATE_TOOL_NAME,
+  LEARNING_PATH_TOOL_NAMES,
+  OPENCODE_CHILD_TOOL_NAME,
+} from "../tool-names.ts";
 import type { ErrorCategory, PivotProposalType } from "../domain.ts";
 import { ERROR_CATEGORY_LABELS } from "./labels.ts";
 
@@ -90,6 +96,41 @@ function summary(tool: PluginToolRenderProps): { headline: string; detail?: stri
         detail: total > 0 ? `${output.chunkStart ?? 0}–${output.chunkEnd ?? 0} of ${total} characters` : undefined,
       };
     }
+    case "learning_path_list_practice_sets": {
+      const count = number(output.setCount);
+      return {
+        headline: "Listed structured practice",
+        detail: `${count} set${count === 1 ? "" : "s"} mapped to this node`,
+      };
+    }
+    case "learning_path_read_practice_problem": {
+      const label = text(output.label) ?? text(output.problemId) ?? "problem";
+      const state = text(output.state)?.replace("_", " ") ?? "unattempted";
+      return {
+        headline: `Read practice problem: ${label}`,
+        detail: `Recorded state: ${state}`,
+      };
+    }
+    case "learning_path_update_practice_problem": {
+      const state = text(output.state)?.replace("_", " ") ?? "updated";
+      return {
+        headline: `Practice problem marked ${state}`,
+        detail: output.changed === false ? "No state change was needed." : "Tutor-tracked progress saved.",
+      };
+    }
+    case OPENCODE_CHILD_TOOL_NAME: {
+      const toolsUsed = Array.isArray(output.toolsUsed)
+        ? output.toolsUsed.filter((item): item is string => typeof item === "string")
+        : [];
+      const sessionId = text(output.sessionId);
+      const parts: string[] = [];
+      if (toolsUsed.length > 0) parts.push(`Tools: ${toolsUsed.slice(0, 4).join(", ")}`);
+      if (sessionId) parts.push(`Session ${sessionId.slice(0, 14)}`);
+      return {
+        headline: "Delegated to OpenCode ACP",
+        ...(parts.length > 0 ? { detail: parts.join(" · ") } : {}),
+      };
+    }
     default:
       return { headline: tool.toolName };
   }
@@ -141,6 +182,10 @@ function rendererFor(toolName: string): PluginToolRenderer {
           "learning_path_suggest_pivot": "Recording an advisory pivot",
           "learning_path_read_workspace_item": "Reading learner workspace material",
           "learning_path_save_artifact": "Saving the produced artifact",
+          "learning_path_list_practice_sets": "Listing structured practice",
+          "learning_path_read_practice_problem": "Reading a practice problem",
+          "learning_path_update_practice_problem": "Recording practice progress",
+          [OPENCODE_CHILD_TOOL_NAME]: "Delegating to OpenCode ACP",
         }[toolName] ?? toolName;
         const pending = toolName === GRAPH_SEARCH_TOOL_NAME
           ? (tool.state === "output-error" ? "The graph search could not complete." : "Preparing…")
@@ -172,7 +217,13 @@ function rendererFor(toolName: string): PluginToolRenderer {
 
 /** Compact renderers suppress raw graph context in the normal chat transcript. */
 export function registerLearningPathToolRenderers(ctx: PluginFrontendContext): () => void {
-  const disposers = [...LEARNING_PATH_TOOL_NAMES, GRAPH_SEARCH_TOOL_NAME].map((toolName) =>
+  const disposers = [
+    ...LEARNING_PATH_TOOL_NAMES,
+    ...LEARNING_PATH_PRACTICE_TOOL_NAMES,
+    LEARNING_PATH_PRACTICE_UPDATE_TOOL_NAME,
+    GRAPH_SEARCH_TOOL_NAME,
+    OPENCODE_CHILD_TOOL_NAME,
+  ].map((toolName) =>
     ctx.registerToolRenderer(rendererFor(toolName)),
   );
   return () => {

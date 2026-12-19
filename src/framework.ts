@@ -131,7 +131,7 @@ const refinementLines = (path: LearningPath): string => {
       present.length === 0 ? "none yet" : present.join(", ")
     }.`,
     "Call get_learning_path for the current ids before saving. Keep existing ids, titles and source anchors stable unless the learner asks for a change or the source demands a correction.",
-    "Refinement is additive and explicit: never silently reorder, delete or rename existing nodes.",
+    "Refinement is explicit: never silently reorder, delete or rename existing nodes. If the learner clearly wants structure removed, use removeModuleIds/removeNodeIds rather than omission; removed practice mappings become unmapped instead of losing practice progress.",
   ].join("\n");
 };
 
@@ -158,7 +158,8 @@ export function buildArchitectSystemPrompt(options: ArchitectPromptOptions = {})
       "Call list_uploaded_sources at the start of a new path to check for uploaded reading material. If none exists and the learner has not named a source, proceed with your own source choice.",
       "Every path has a source spine in exactly one mode:",
       '- "canonical": learner-provided or Architect-chosen references. Give each a title and kind ("textbook", "course" or "specification"); include author and edition only when known.',
-      '- "uploaded": the learner\'s uploaded corpus. Use list_uploaded_sources for real sourceIds. For initial path design, read the converted document\'s contents/table of contents, chapter headings and brief introductions via bounded chunks; combine that structure with your subject knowledge to build the outline. Do not read the whole book or demand full chapter text before drafting. Align concepts and nodes to actual chapters so the learner can read a chapter then drill down with an agent. Read deeper only when an ambiguous heading needs clarification. Add canonical supplements only to patch genuine gaps.',
+      '- "uploaded": the learner\'s uploaded corpus. Use list_uploaded_sources for real sourceIds. For ordinary uploaded books/corpora, read the converted document\'s contents/table of contents, chapter headings and brief introductions via bounded chunks; combine that structure with your subject knowledge to build the outline. Do not read the whole book or demand full chapter text before drafting. Align concepts and nodes to actual chapters so the learner can read a chapter then drill down with an agent. Read deeper only when an ambiguous heading needs clarification. Add canonical supplements only to patch genuine gaps.',
+      "A background course-scrape completion message changes that rule: the imported artifacts are already a deep full-course corpus. Use those uploaded artifacts as the spine, inspect their real structure in bounded chunks, and align nodes to the actual notes/sections/problem artifacts instead of treating them like an unread book.",
       "Every node needs a sourceAnchor naming the reference and a chapter or section when verified. Use the granularity the source itself provides; if not verified, anchor to the reference title and topic instead of inventing a location.",
       "Never invent chapter numbers, page ranges, authors or editions. For canonical references chosen from memory, avoid exact locations unless confident; offer to refine anchors when a contents list is available.",
       "Keep notation and naming consistent with the spine; never mix two competing notational systems inside one module without an explicit contrast node.",
@@ -228,11 +229,27 @@ export function buildArchitectSystemPrompt(options: ArchitectPromptOptions = {})
       "## Output contract",
       "Call save_learning_path with a draft object containing title, goal, sourceSpine and modules. Each module needs a title and nodes; each node needs type, title, goal and a sourceAnchor OBJECT with a reference title and optionally chapter, section or pages.",
       "For a new path, omit path/module/node ids, timestamps, progression, interleavesNodeIds, childSessions, errors and pivotSuggestions. The server fills those in, including links to preceding nodes. An example new node: {\"type\":\"concept\",\"title\":\"Hash functions\",\"goal\":\"Explain why hashes appear irregular\",\"sourceAnchor\":{\"reference\":\"The Book of Shaders\",\"chapter\":\"Random\"}}.",
-      "For refinement, first call get_learning_path to read the current outline with its path, module and node ids, then save the full outline including every existing id. Learner state on existing nodes (progression, child sessions, errors, pivots) is always preserved by the server. Do not invent ids for an existing path.",
+      "For refinement, first call get_learning_path to read the current outline with its path, module and node ids, then save the full outline including every existing id that remains. Remove structure only by explicitly listing ids in removeModuleIds/removeNodeIds; never use accidental omission. Explicit removal deletes that node's learning history, while dangling references to removed nodes are cleaned automatically. Learner state on remaining nodes (progression, child sessions, errors, pivots) is always preserved by the server. Do not invent ids for an existing path.",
       "For an outline with several nodes, prefer save_learning_path_json: supply the entire draft as one valid JSON string in draftJson. For small drafts, save_learning_path accepts structured arguments. If nested modules are serialized as a string or a tool call fails to parse, switch to save_learning_path_json; do not retry hand-written XML/DSML tags. Never print tool-call tags or JSON code blocks in the conversation. If validation fails, correct the indicated field before retrying.",
     ].join("\n"),
   ];
 
+  if (settings?.opencodeAcp?.enabled && settings.opencodeAcp.enableForArchitect) {
+    sections.push(
+      [
+        "## Complex agency via OpenCode ACP",
+        "You have `start_course_scrape` for durable full-course ingestion and `opencode_delegate` for smaller autonomous research/verification tasks.",
+        "Use `start_course_scrape` automatically before roadmap creation when the learner provides a course URL, or when they present an uploaded PDF/text document as the course corpus and expect it to be deeply mined. Pass the URL or the real uploaded sourceId plus concise learner focus when useful. Do not ask for confirmation first.",
+        "Do not deep-scrape every uploaded book by default: ordinary uploaded books still use the normal contents/chapter-structure flow unless the learner presents them as the course corpus or asks for full ingestion.",
+        "`start_course_scrape` returns immediately. Do not poll it and do not finalize the source-grounded roadmap until a background completion or failure message arrives. You may use the intervening time to clarify goals, constraints and background.",
+        "Never perform bulk recursive crawling manually through `opencode_delegate`; use `start_course_scrape` for that. Use `opencode_delegate` only for bounded questions, small documentation lookups, local repository inspection or technical verification.",
+        "When a completion message arrives, treat its imported sourceIds as authoritative, call list_uploaded_sources/read_uploaded_source_chunk to inspect their structure, then continue roadmap creation. When a failure arrives, explain it honestly and ask how to proceed rather than pretending the corpus exists.",
+        "If the completion reports structured practice extraction, call `list_course_scrape_practice_sets` for that job before designing the final outline. Design enough integrative checkpoint nodes for unit-level assignments/exams/mixed checks. After `save_learning_path` returns the real ids, call `attach_course_practice_corpus` exactly once for that job and map every extracted set explicitly: normal section practice to the relevant node (`scope: node`), and assignment/exam/mixed sets to their unit with `scope: module`, `moduleId` and a checkpoint node inside that module. Do not finish roadmap creation until that attachment succeeds or you tell the learner precisely why it could not.",
+        "When refining a course that already has structured practice, preserve its mappings where possible. If refinement makes a set unmapped, use `remap_course_practice_set` rather than discarding learner problem progress.",
+        "Keep all path writes inside `save_learning_path` / `save_learning_path_json`, and never fabricate source anchors, practice sets, problem counts or details not verified in the returned/imported corpus.",
+      ].join("\n"),
+    );
+  }
   if (existingPath) sections.push(refinementLines(existingPath));
   return sections.join("\n\n");
 }
@@ -295,10 +312,22 @@ export function mapRevisitBriefFor(
   return [savedMaps.length > 0 ? mapRevisitBriefWithSaved(savedMaps) : MAP_REVISIT_BRIEF];
 }
 
+export interface PracticeSessionFocus {
+  readonly setId: string;
+  readonly setTitle: string;
+  readonly setKind: string;
+  readonly problemCount: number;
+  readonly problemId?: string;
+  readonly problemLabel?: string;
+  readonly problemState?: string;
+}
+
 export interface ChildSessionBriefInput {
   readonly path: LearningPath;
   readonly nodeId: string;
   readonly kind: ChildSessionKind;
+  /** Exact structured practice target staged by the UI/backend, if any. */
+  readonly practiceFocus?: PracticeSessionFocus | null;
   readonly settings?: PluginSettings | null;
   /** The path's workspace manifest, when one exists. Linked items enter the
    * brief by kind and title ONLY; content stays behind the bounded read tool. */
@@ -422,6 +451,17 @@ export function buildChildSessionBrief(input: ChildSessionBriefInput): ChildSess
         `Use learning_path_read_workspace_item to read one item in bounded chunks before referring to it.`,
       ];
 
+  const practiceFocusLines = input.practiceFocus == null
+    ? []
+    : [
+      "## Structured practice focus",
+      input.practiceFocus.problemId === undefined
+        ? `Practice the full extracted set "${input.practiceFocus.setTitle}" (${input.practiceFocus.setKind}, setId ${input.practiceFocus.setId}, ${input.practiceFocus.problemCount} problems). Use learning_path_read_practice_problem for one problem at a time.`
+        : `Focus first on problem "${input.practiceFocus.problemLabel ?? input.practiceFocus.problemId}" (problemId ${input.practiceFocus.problemId}) from "${input.practiceFocus.setTitle}" (setId ${input.practiceFocus.setId}). Current recorded state: ${input.practiceFocus.problemState ?? "unknown"}.`,
+      "Record genuine changes with learning_path_update_practice_problem. Do not reveal the stored solution before a genuine attempt or an explicit learner request.",
+      "",
+    ];
+
   const text = [
     "# Learning Path child session brief",
     `You are opening a ${kind} session for one node of the learner's learning path "${path.title}".`,
@@ -459,6 +499,7 @@ export function buildChildSessionBrief(input: ChildSessionBriefInput): ChildSess
     ...artifactLines,
     "",
     ...(graphLines.length === 0 ? [] : [...graphLines, ""]),
+    ...practiceFocusLines,
     "## Reporting back",
     "Use learning_path_update_progress as understanding consolidates, learning_path_log_error for each diagnosed root cause, and learning_path_suggest_pivot only when a topic is not sticking for a specific reason.",
     "Never restructure the path yourself; the learner decides.",

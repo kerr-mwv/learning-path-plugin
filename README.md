@@ -7,7 +7,6 @@ progression, errors and advisory pivots back to the path.
 
 This is a LearnHarness Community plugin (`apiVersion: 1`, id `learning-path`,
 `minAppVersion 0.6.0`).
-
 ## The framework
 
 Most self-directed study fails in one of two ways: unstructured wandering
@@ -183,6 +182,15 @@ Knowledge Graph records.
    suggestions and — when the path has one — its Workspace, with your notes
    carried verbatim. Both download locally; exporting never changes the path or
    any native chat.
+8. **Scrape a course (experimental).** If OpenCode ACP is enabled, ask the
+   Architect to scrape a course URL. It delegates crawling to OpenCode, imports
+   validated Markdown artifacts into your source library, and — when the course
+   has practice problems — imports them as a structured practice corpus. Track
+   progress in the Architect pane's scrape status strip.
+9. **Work through practice problems.** When a path has a practice corpus, open
+   the **Practice** screen in the Path Hub to see worksheets of extracted
+   problems. In a linked Practice chat, the tutor can list sets, read problems,
+   and update problem states as you work through them.
 
 There is deliberately **no scheduling**: no hours, days, streaks or completion
 dates. Any node can be opened at any time.
@@ -243,6 +251,100 @@ unchanged. A retained search tool also fails softly if access disappears or the
 setting is disabled. Turning the setting off cannot retract context already
 received earlier in an ongoing conversation; start a fresh session to exclude
 that history entirely.
+
+## Experimental OpenCode ACP delegation
+
+Enable **Settings → Learning Paths → OpenCode ACP agency** to let the Path
+Architect, linked Teaching/Practice sessions, and optionally normal LearnHarness
+chats delegate complex tasks to an external [`opencode acp`](https://opencode.ai)
+process. It is off by default.
+
+When enabled, agents gain a delegation tool (`opencode_delegate` for the
+Architect, `learning_path_opencode_delegate` for linked child sessions) that
+spawns `opencode acp` as a subprocess and speaks JSON-RPC 2.0 over stdio. The
+agent can ask OpenCode to do web research, read URLs, inspect codebases, run
+commands, or any other task that benefits from a full coding agent with tool
+access.
+
+**Configuration** (Settings → Learning Paths → OpenCode ACP agency):
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| Enabled | off | Master switch for all OpenCode delegation |
+| Command | auto-detect | Binary name/path; omitted auto-detects `opencode` or `~/.opencode/bin/opencode` |
+| Working directory | path workspace | Default cwd for OpenCode sessions |
+| Model | host default | OpenCode model config id (e.g. `provider/model`) |
+| Permission mode | `full` | `full`, `workspace`, or `read_only` — authority granted to delegated sessions |
+| Enable for Architect | on | Allow the Path Architect to delegate |
+| Enable for child sessions | on | Allow linked Teaching/Practice sessions to delegate |
+| Enable for normal sessions | on | Allow unlinked LearnHarness chats to delegate |
+
+**Safety model:** the plugin validates the OpenCode binary exists and is
+executable before enabling. Permission modes constrain what the delegated
+session can do. Timeouts are bounded (default 300s, max 600s). Responses are
+capped at 24,000 characters. The plugin never passes credentials to OpenCode —
+it inherits the host environment.
+
+## Experimental course scraping
+
+The Architect gains a `start_course_scrape` tool that delegates durable,
+resumable course ingestion to OpenCode. Give it a URL (e.g. a university course
+page) or a previously uploaded source, and OpenCode crawls the site, extracts
+Markdown artifacts (notes, practice problems, assignments, exams, references),
+and imports validated results into the plugin's source library.
+
+**How it works:**
+
+1. The Architect calls `start_course_scrape` with a URL or source id and an
+   optional focus string.
+2. The plugin creates a durable job record under `course-scrapes/<jobId>/` and
+   spawns OpenCode to crawl the target.
+3. OpenCode owns the crawl frontier and extraction decisions, writing Markdown
+   files and a `manifest.json` into the job's `work/` directory.
+4. On completion, the plugin validates the manifest, imports accepted artifacts
+   into the source library (hash-deduplicated), rewrites asset links, and
+   notifies the Architect conversation.
+5. If a `practice-index.json` is present, the plugin validates and imports
+   structured practice sets into the path's practice corpus (see below).
+
+**Job lifecycle:** `queued → running → succeeded | failed | cancelled`. Jobs
+survive plugin restarts; the Architect can check status with
+`get_course_scrape_status` and cancel with `cancel_course_scrape`. The
+Architect pane shows a live status strip with progress cards.
+
+**Safety model:** only validated Markdown artifacts enter the source corpus.
+The plugin validates every file path (no traversal, no symlinks), every
+artifact kind, and every practice extraction before import. OpenCode can be
+flexible in how it crawls, but the plugin is strict about what it accepts.
+
+## Structured practice corpus
+
+When a course scrape produces a `practice-index.json`, the plugin imports
+structured practice sets into a per-path practice corpus stored under
+`practice-corpora/<pathId>/`. Each set contains real problems extracted from
+the course, with prompts, optional solutions, and assets.
+
+**Practice set kinds:** `practice`, `assignment`, `exam`.
+
+**Problem states:** `unattempted → attempted → solved | needs_review`. States
+are tracked per problem with attribution (learner or tutor) and optional notes.
+
+**Linked session tools:**
+
+| Tool | Availability | What it does |
+| --- | --- | --- |
+| `learning_path_list_practice_sets` | All linked turns | List practice sets accessible from the current node |
+| `learning_path_read_practice_problem` | All linked turns | Read a problem's prompt, assets, and (for tutors) solution |
+| `learning_path_update_practice_problem` | Linked practice sessions only | Update a problem's state (`attempted`, `solved`, `needs_review`) |
+
+**Path Hub integration:** the Path Hub shows a **Practice** screen with a
+worksheet view of each set. Problems render with their prompts, assets are
+inlined (images up to 3 MiB), and state is visible at a glance. Practice sets
+are targeted at either a single node or a module checkpoint.
+
+**Extraction format:** see [
+`docs/practice-extraction.md`](./docs/practice-extraction.md) for the
+`practice-index.json` contract that OpenCode writes and the plugin validates.
 
 ## Node taxonomy
 
@@ -336,6 +438,10 @@ and offers no such affordance.
 | `src/view/*` | Architect chat, inspector, error ledger, pivots, dialogs, tool cards |
 | `src/settings.ts` | Artifact defaults, graph-tutoring opt-in, Architect model, safe path deletion |
 | `src/graph-context.ts` | Bounded read-only proposition matching and shared graph-tutoring rules |
+| `src/opencode-acp.ts` | OpenCode ACP client: JSON-RPC 2.0 over stdio for delegating complex tasks |
+| `src/course-scraper.ts` | Durable, resumable course ingestion supervised by the plugin, crawled by OpenCode |
+| `src/practice-corpus.ts` | Per-course structured practice corpora: storage, worksheet rendering, state tracking |
+| `src/practice-extraction.ts` | Validation contract for `practice-index.json` and referenced files |
 | `scripts/build.mjs` | Guarded esbuild bundle into `dist/` |
 | `scripts/install-plugin-local.mjs` | Portable local installer |
 | `scripts/check-sdk.mjs` | Typecheck preflight for the external SDK types |
@@ -378,6 +484,10 @@ typecheck` explains this if the folder is missing.
 | `path-hub*`, `session-*`, `error-ledger`, `pivot-banner`, `settings-page` | View lifecycle, tree, dialogs, session launch/link/navigation |
 | `build` | `dist/` layout, manifest, symlink and `dist/data` refusal |
 | `lifecycle` | Enable/disable/re-enable idempotency, late async fencing, host-owned Escape, `install:local` preserving `data/` |
+| `opencode-acp` | ACP client: initialize, session lifecycle, prompt/cancel, permission handling, timeout/abort |
+| `course-scraper` | Job lifecycle, manifest validation, source import, asset rewriting, restart/cancel |
+| `practice-corpus`, `practice-integration` | Corpus storage, extraction validation, worksheet rendering, state updates, path deletion cleanup |
+| `path-hub-practice` | Practice screen, worksheet view, set listing, problem state display |
 
 All UI tests mount the real views against recorded host primitives and an
 in-memory backend. No model request, network call or browser page is involved.

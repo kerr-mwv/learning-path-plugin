@@ -68,6 +68,10 @@ export function createErrorLedger(
 
   let handles: PluginWidgetHandle<unknown>[] = [];
   let disposed = false;
+  /** Entries whose reflection note editor is currently expanded. */
+  const openEditors = new Set<string>();
+  let lastPath: LearningPath | null = null;
+  let lastNode: PathNode | null = null;
 
   const clear = (): void => {
     for (const handle of handles.reverse()) handle.dispose();
@@ -120,14 +124,35 @@ export function createErrorLedger(
 
     const actions = element(document, "div", "lp-error-note-actions");
     row.append(actions);
-    button(actions, entry.notes === undefined ? "Save note" : "Update note", () => {
-      const value = input.value.trim();
-      void options.update(entry.id, { notes: value.length === 0 ? null : value });
-    });
+    button(
+      actions,
+      entry.notes === undefined ? "Save note" : "Update note",
+      () => {
+        const value = input.value.trim();
+        openEditors.delete(entry.id);
+        void options.update(entry.id, { notes: value.length === 0 ? null : value });
+      },
+      { variant: "default" },
+    );
+    button(
+      actions,
+      "Cancel",
+      () => {
+        openEditors.delete(entry.id);
+        rerender();
+      },
+      { variant: "ghost" },
+    );
     if (entry.notes !== undefined) {
-      button(actions, "Clear note", () => {
-        void options.update(entry.id, { notes: null });
-      }, { variant: "ghost" });
+      button(
+        actions,
+        "Clear note",
+        () => {
+          openEditors.delete(entry.id);
+          void options.update(entry.id, { notes: null });
+        },
+        { variant: "ghost" },
+      );
     }
     parent.append(row);
   };
@@ -173,7 +198,30 @@ export function createErrorLedger(
       },
       { variant: entry.resolved ? "ghost" : "default" },
     );
-    noteEditor(actions, entry);
+    const editing = openEditors.has(entry.id);
+    if (!editing) {
+      button(
+        actions,
+        entry.notes === undefined ? "Add note" : "Edit note",
+        () => {
+          openEditors.add(entry.id);
+          rerender();
+        },
+        { variant: "outline" },
+      );
+      if (entry.notes !== undefined) {
+        button(
+          actions,
+          "Clear note",
+          () => {
+            void options.update(entry.id, { notes: null });
+          },
+          { variant: "ghost" },
+        );
+      }
+    } else {
+      noteEditor(article, entry);
+    }
     parent.append(article);
   };
 
@@ -235,52 +283,64 @@ export function createErrorLedger(
     root.append(element(document, "p", "lp-muted", "Select a node to inspect its errors."));
   };
 
-  return {
-    render(path, node) {
-      if (disposed || signal.aborted) return;
-      clear();
-      if (!path || !node) {
-        empty();
-        return;
-      }
+  const renderState = (path: LearningPath | null, node: PathNode | null): void => {
+    if (disposed || signal.aborted) return;
+    if (node?.id !== lastNode?.id) openEditors.clear();
+    lastPath = path;
+    lastNode = node;
+    clear();
+    if (!path || !node) {
+      empty();
+      return;
+    }
 
-      const groups = entriesByCategory(node);
-      if (groups.length === 0) {
-        root.append(
+    const groups = entriesByCategory(node);
+    if (groups.length === 0) {
+      root.append(
+        element(
+          document,
+          "p",
+          "lp-muted",
+          "No errors are logged on this node. Child sessions add them by root cause.",
+        ),
+      );
+    } else {
+      for (const [category, entries] of groups) {
+        const group = element(document, "section", "lp-error-group");
+        group.dataset.category = category;
+        const heading = element(document, "h4", "lp-section-title");
+        heading.append(
           element(
             document,
-            "p",
-            "lp-muted",
-            "No errors are logged on this node. Child sessions add them by root cause.",
+            "span",
+            "lp-error-category",
+            `${ERROR_CATEGORY_LABELS[category]} (${entries.length})`,
           ),
         );
-      } else {
-        for (const [category, entries] of groups) {
-          const group = element(document, "section", "lp-error-group");
-          group.dataset.category = category;
-          const heading = element(document, "h4", "lp-section-title");
-          heading.append(
-            element(
-              document,
-              "span",
-              "lp-error-category",
-              `${ERROR_CATEGORY_LABELS[category]} (${entries.length})`,
-            ),
-          );
-          group.append(heading);
-          for (const entry of entries) renderEntry(group, entry);
-          root.append(group);
-        }
+        group.append(heading);
+        for (const entry of entries) renderEntry(group, entry);
+        root.append(group);
       }
+    }
 
-      const inherited = collectErrorWatchpoints(path, node.id).filter(
-        (watchpoint) => watchpoint.nodeId !== node.id,
-      );
-      renderInherited(inherited);
+    const inherited = collectErrorWatchpoints(path, node.id).filter(
+      (watchpoint) => watchpoint.nodeId !== node.id,
+    );
+    renderInherited(inherited);
+  };
+
+  const rerender = (): void => {
+    renderState(lastPath, lastNode);
+  };
+
+  return {
+    render(path, node) {
+      renderState(path, node);
     },
     dispose() {
       if (disposed) return;
       disposed = true;
+      openEditors.clear();
       clear();
       root.remove();
     },

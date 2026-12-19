@@ -338,10 +338,23 @@ export function createWorkspacePane(
           error.setAttribute("role", "alert");
           error.hidden = true;
 
+          const actions = element(dialogDocument, "div", "lp-dialog-actions");
+          const cancelHost = element(dialogDocument, "span", "lp-button-host");
           const saveHost = element(dialogDocument, "span", "lp-button-host");
-          root.append(error, saveHost);
+          actions.append(cancelHost, saveHost);
+          root.append(error, actions);
           content.append(root);
 
+          const cancel = ctx.ui.mountButton(
+            cancelHost,
+            {
+              label: "Cancel",
+              variant: "outline",
+              size: "sm",
+              onClick: () => close(),
+            },
+            { signal: contentSignal },
+          );
           const save = ctx.ui.mountButton(
             saveHost,
             {
@@ -382,10 +395,11 @@ export function createWorkspacePane(
             },
             { signal: contentSignal },
           );
-          dialogHandles.push(save);
+          dialogHandles.push(cancel, save);
           return () => {
+            cancel.dispose();
             save.dispose();
-            dialogHandles = dialogHandles.filter((handle) => handle !== save);
+            dialogHandles = dialogHandles.filter((handle) => handle !== save && handle !== cancel);
             root.remove();
           };
         },
@@ -431,10 +445,23 @@ export function createWorkspacePane(
           error.setAttribute("role", "alert");
           error.hidden = true;
 
+          const actions = element(dialogDocument, "div", "lp-dialog-actions");
+          const cancelHost = element(dialogDocument, "span", "lp-button-host");
           const saveHost = element(dialogDocument, "span", "lp-button-host");
-          root.append(error, saveHost);
+          actions.append(cancelHost, saveHost);
+          root.append(error, actions);
           content.append(root);
 
+          const cancel = ctx.ui.mountButton(
+            cancelHost,
+            {
+              label: "Cancel",
+              variant: "outline",
+              size: "sm",
+              onClick: () => close(),
+            },
+            { signal: contentSignal },
+          );
           const save = ctx.ui.mountButton(
             saveHost,
             {
@@ -465,10 +492,11 @@ export function createWorkspacePane(
             },
             { signal: contentSignal },
           );
-          dialogHandles.push(save);
+          dialogHandles.push(cancel, save);
           return () => {
+            cancel.dispose();
             save.dispose();
-            dialogHandles = dialogHandles.filter((handle) => handle !== save);
+            dialogHandles = dialogHandles.filter((handle) => handle !== save && handle !== cancel);
             root.remove();
           };
         },
@@ -523,10 +551,23 @@ export function createWorkspacePane(
           error.setAttribute("role", "alert");
           error.hidden = true;
 
+          const actions = element(dialogDocument, "div", "lp-dialog-actions");
+          const cancelHost = element(dialogDocument, "span", "lp-button-host");
           const saveHost = element(dialogDocument, "span", "lp-button-host");
-          root.append(error, saveHost);
+          actions.append(cancelHost, saveHost);
+          root.append(error, actions);
           content.append(root);
 
+          const cancel = ctx.ui.mountButton(
+            cancelHost,
+            {
+              label: "Cancel",
+              variant: "outline",
+              size: "sm",
+              onClick: () => close(),
+            },
+            { signal: contentSignal },
+          );
           const save = ctx.ui.mountButton(
             saveHost,
             {
@@ -556,7 +597,7 @@ export function createWorkspacePane(
             },
             { signal: contentSignal },
           );
-          dialogHandles.push(save);
+          dialogHandles.push(cancel, save);
 
           let converted: { name: string; markdown: string } | null = null;
           void (async () => {
@@ -575,8 +616,9 @@ export function createWorkspacePane(
           })();
 
           return () => {
+            cancel.dispose();
             save.dispose();
-            dialogHandles = dialogHandles.filter((handle) => handle !== save);
+            dialogHandles = dialogHandles.filter((handle) => handle !== save && handle !== cancel);
             root.remove();
             resolve();
           };
@@ -661,7 +703,20 @@ export function createWorkspacePane(
       "change",
       () => {
         if (signal.aborted || disposed) return;
-        queueFiles([...(fileInput.files ?? [])]);
+        const list = fileInput.files;
+        const files: File[] = [];
+        if (list) {
+          if (typeof list.length === "number") {
+            for (let index = 0; index < list.length; index += 1) {
+              const item = list.item?.(index) ?? list[index];
+              if (item) files.push(item);
+            }
+          } else {
+            const first = list.item?.(0);
+            if (first) files.push(first);
+          }
+        }
+        queueFiles(files);
         fileInput.value = "";
       },
       { signal },

@@ -23,9 +23,16 @@ import type {
 } from "learnharness-plugin-api";
 import { ARTIFACT_TYPES, DomainValidationError, NODE_TYPES, PROGRESSION_STATES, parseLearningPath } from "./domain.ts";
 import type { LearningPath, UploadedSourceReference } from "./domain.ts";
+import type { CourseScrapeManager } from "./course-scraper.ts";
+import { practiceSetTargetError } from "./practice-corpus.ts";
+import type { PracticeCorpusStore, PracticeTarget } from "./practice-corpus.ts";
+import type { PracticeSetKind } from "./practice-extraction.ts";
 import { buildArchitectSystemPrompt } from "./framework.ts";
+import { runOpenCodeAcpTask } from "./opencode-acp.ts";
+import type { OpenCodeRunOptions, OpenCodeRunResult } from "./opencode-acp.ts";
 import { StoreError } from "./store.ts";
 import type { ArchitectModelConfig, LearningPathStore } from "./store.ts";
+import { COURSE_SCRAPE_ARCHITECT_TOOL_NAME, OPENCODE_ARCHITECT_TOOL_NAME } from "./tool-names.ts";
 
 /** Stable definition id: conversations reference it across activations. */
 export const ARCHITECT_DEFINITION_ID = "path-architect";
@@ -42,6 +49,14 @@ export interface ArchitectAgentOptions {
   readonly activeChatId: () => string | null;
   /** Backend hook for `ctx.events.emit` after a successful tool write. */
   readonly onPathSaved?: (path: LearningPath, created: boolean) => void;
+  /** Optional seam for running OpenCode ACP tasks (defaults to `runOpenCodeAcpTask`). */
+  readonly runOpenCodeTask?: (options: OpenCodeRunOptions) => Promise<OpenCodeRunResult>;
+  /** Durable background course-ingestion supervisor owned by the backend. */
+  readonly courseScraper?: CourseScrapeManager;
+  /** Per-course practice corpus store owned by the backend. */
+  readonly practiceCorpus?: PracticeCorpusStore;
+  /** Backend hook for live practice-corpus notifications after tool writes. */
+  readonly onPracticeChanged?: (pathId: string, detail: Record<string, unknown>) => void;
 }
 
 export interface ArchitectRegistration {
@@ -318,34 +333,96 @@ function pathOutline(path: LearningPath): Record<string, unknown> {
   };
 }
 
+function explicitRemovalIds(args: Record<string, unknown>, key: "removeModuleIds" | "removeNodeIds"): Set<string> {
+  const raw = args[key];
+  if (raw === undefined) return new Set<string>();
+  if (!Array.isArray(raw)) throw new DraftError(`${key} must be an array of existing ids; nothing was written.`);
+  const ids = new Set<string>();
+  for (const value of raw) {
+    if (typeof value !== "string" || value.trim().length === 0 || value.length > 128) {
+      throw new DraftError(`${key} must contain only non-empty id strings; nothing was written.`);
+    }
+    if (ids.has(value)) throw new DraftError(`${key} repeats id "${value}"; nothing was written.`);
+    ids.add(value);
+  }
+  return ids;
+}
+
 /** Complete the server-owned fields without changing existing learner state on refinement. */
 function completeDraft(args: Record<string, unknown>, existing: LearningPath | null, chatId: string): Record<string, unknown> {
   const modules = args.modules;
   if (!Array.isArray(modules)) return { ...args, id: args.id ?? randomUUID(), architectChatId: chatId };
+  const removeModuleIds = explicitRemovalIds(args, "removeModuleIds");
+  const removeNodeIds = explicitRemovalIds(args, "removeNodeIds");
   const previousNodes = new Map(existing?.modules.flatMap(module => module.nodes.map(node => [node.id, node] as const)) ?? []);
   const previousModules = new Map(existing?.modules.map(module => [module.id, module] as const) ?? []);
   const preceding: string[] = [];
+  if (!existing && (removeModuleIds.size > 0 || removeNodeIds.size > 0)) {
+    throw new DraftError("removeModuleIds/removeNodeIds can only refine an existing path; nothing was written.");
+  }
   if (existing) {
-    const suppliedModules = new Set(modules.map(module => module?.id));
-    const missingModules = existing.modules.map(module => module.id).filter(id => !suppliedModules.has(id));
-    const suppliedNodes = new Set(modules.flatMap(module => Array.isArray(module?.nodes) ? module.nodes.map((node: { id?: unknown }) => node?.id) : []));
-    const missingNodes = [...previousNodes.keys()].filter(id => !suppliedNodes.has(id));
+    for (const id of removeModuleIds) {
+      if (!previousModules.has(id)) throw new DraftError(`removeModuleIds contains unknown module id "${id}"; nothing was written.`);
+    }
+    for (const id of removeNodeIds) {
+      if (!previousNodes.has(id)) throw new DraftError(`removeNodeIds contains unknown node id "${id}"; nothing was written.`);
+    }
+    const suppliedModules = new Set(modules.map(module => isRecord(module) ? module.id : undefined));
+    const suppliedNodes = new Set(modules.flatMap(module => isRecord(module) && Array.isArray(module.nodes) ? module.nodes.map((node: { id?: unknown }) => isRecord(node) ? node.id : undefined) : []));
+    for (const id of removeModuleIds) {
+      if (suppliedModules.has(id)) {
+        throw new DraftError(`Module "${id}" is both supplied and listed in removeModuleIds; nothing was written.`);
+      }
+    }
+    for (const id of removeNodeIds) {
+      if (suppliedNodes.has(id)) {
+        throw new DraftError(`Node "${id}" is both supplied and listed in removeNodeIds; nothing was written.`);
+      }
+    }
+    const ownerByNode = new Map(existing.modules.flatMap(module => module.nodes.map(node => [node.id, module.id] as const)));
+    const missingModules = existing.modules.map(module => module.id).filter(id => !suppliedModules.has(id) && !removeModuleIds.has(id));
+    const missingNodes = [...previousNodes.keys()].filter((id) => {
+      if (suppliedNodes.has(id) || removeNodeIds.has(id)) return false;
+      const owner = ownerByNode.get(id);
+      return owner === undefined || !removeModuleIds.has(owner);
+    });
     if (missingModules.length > 0 || missingNodes.length > 0) {
       throw new DraftError(
-        "Refinement must include every existing module and node id; nothing was written. " +
+        "Refinement must include every existing module and node id unless it is explicitly listed in removeModuleIds/removeNodeIds; nothing was written. " +
           (missingModules.length > 0 ? `Missing module ids: ${missingModules.join(", ")}. ` : "") +
           (missingNodes.length > 0 ? `Missing node ids: ${missingNodes.join(", ")}. ` : "") +
           `Call get_learning_path with id "${existing.id}" for the current outline.`,
       );
     }
   }
+  const deletedNodeIds = new Set(removeNodeIds);
+  if (existing) {
+    const suppliedNodeIds = new Set(modules.flatMap(module => isRecord(module) && Array.isArray(module.nodes) ? module.nodes.map((node: { id?: unknown }) => isRecord(node) && typeof node.id === "string" ? node.id : undefined) : []));
+    for (const module of existing.modules) {
+      if (!removeModuleIds.has(module.id)) continue;
+      for (const node of module.nodes) {
+        if (!suppliedNodeIds.has(node.id)) deletedNodeIds.add(node.id);
+      }
+    }
+  }
+  const keptModules = modules
+    .filter((rawModule) => !(isRecord(rawModule) && typeof rawModule.id === "string" && removeModuleIds.has(rawModule.id)))
+    .map((rawModule) => {
+      if (!isRecord(rawModule) || !Array.isArray(rawModule.nodes)) return rawModule;
+      return {
+        ...rawModule,
+        nodes: rawModule.nodes.filter((rawNode: unknown) =>
+          !(isRecord(rawNode) && typeof rawNode.id === "string" && deletedNodeIds.has(rawNode.id))),
+      };
+    });
+  const { removeModuleIds: _removeModuleIds, removeNodeIds: _removeNodeIds, ...draftFields } = args;
   return {
     // Path-level preferences the draft does not mention survive refinement.
     ...(existing && existing.artifactDefault !== undefined ? { artifactDefault: existing.artifactDefault } : {}),
-    ...args,
+    ...draftFields,
     id: args.id ?? randomUUID(),
     architectChatId: chatId,
-    modules: modules.map((rawModule) => {
+    modules: keptModules.map((rawModule) => {
       if (!isRecord(rawModule)) return rawModule;
       const module = rawModule;
       const old = typeof module.id === "string" ? previousModules.get(module.id) : undefined;
@@ -356,15 +433,27 @@ function completeDraft(args: Record<string, unknown>, existing: LearningPath | n
           const node = rawNode;
           const oldNode = typeof node.id === "string" ? previousNodes.get(node.id) : undefined;
           const id = node.id ?? randomUUID();
+          const rawInterleaves = node.interleavesNodeIds ?? oldNode?.interleavesNodeIds ?? preceding.slice(-2);
+          const interleavesNodeIds = Array.isArray(rawInterleaves)
+            ? rawInterleaves.filter((target) => typeof target !== "string" || !deletedNodeIds.has(target))
+            : rawInterleaves;
+          const rawPivots = oldNode?.pivotSuggestions ?? node.pivotSuggestions ?? [];
+          const pivotSuggestions = Array.isArray(rawPivots)
+            ? rawPivots.map((pivot) => {
+                if (!isRecord(pivot) || typeof pivot.insertedNodeId !== "string" || !deletedNodeIds.has(pivot.insertedNodeId)) return pivot;
+                const { insertedNodeId: _insertedNodeId, ...rest } = pivot;
+                return rest;
+              })
+            : rawPivots;
           // Learner state belongs to the store once a node exists: progress, child-chat
           // links, errors and pivots recorded since the model last looked must survive.
           const complete = {
             ...oldNode, ...node, id,
             progression: oldNode?.progression ?? node.progression ?? "unstarted",
-            interleavesNodeIds: node.interleavesNodeIds ?? oldNode?.interleavesNodeIds ?? preceding.slice(-2),
+            interleavesNodeIds,
             childSessions: oldNode?.childSessions ?? node.childSessions ?? [],
             errors: oldNode?.errors ?? node.errors ?? [],
-            pivotSuggestions: oldNode?.pivotSuggestions ?? node.pivotSuggestions ?? [],
+            pivotSuggestions,
           };
           preceding.push(id as string);
           return complete;
@@ -383,7 +472,7 @@ function getLearningPathTool(
     name: "get_learning_path",
     description:
       "Read the current outline of a learning path, including path, module and node ids. " +
-      "Call this before refining a path: save_learning_path must echo every existing module and node id. " +
+      "Call this before refining a path: save_learning_path must echo every existing module and node id unless it is explicitly removed. " +
       "The outline lists the learner's node-linked workspace material by kind and title only; read a " +
       "source item with read_uploaded_source_chunk using its sourceId. " +
       "Without id, returns the path most recently saved by this conversation, or the list of paths.",
@@ -432,8 +521,9 @@ function saveLearningPathTool(
       : "Save a path draft. Supply title, goal, sourceSpine and modules with semantic node " +
         "fields (type, title, goal, sourceAnchor OBJECT). The server adds ids, timestamps, " +
         "unstarted progression, empty state arrays and interleaving with preceding nodes. " +
-        "For refinement call get_learning_path first and include the existing path, module and node ids; " +
-        "learner state on existing nodes is always preserved. " +
+        "For refinement call get_learning_path first and include the existing path, module and node ids unless " +
+        "they are explicitly listed in removeModuleIds/removeNodeIds. Explicit removal deletes that node history; " +
+        "references to removed nodes are cleaned automatically. Learner state on remaining nodes is always preserved. " +
         "Do not emit XML tags, a JSON string or prose. Invalid drafts are rejected without writing.",
     parameters: jsonInput ? objectSchema({
       draftJson: { type: "string", description: "JSON object with title, goal, sourceSpine and modules; no markup or code fences." },
@@ -446,6 +536,8 @@ function saveLearningPathTool(
       updatedAt: { type: "string", description: "Optional legacy field; the server always updates this." },
       architectChatId: { type: "string", description: "Optional legacy field; the server links the active conversation." },
       artifactDefault: { type: "string", enum: ARTIFACT_TYPES },
+      removeModuleIds: { type: "array", maxItems: 200, items: { type: "string" }, description: "Only for refinement: existing module ids to remove explicitly." },
+      removeNodeIds: { type: "array", maxItems: 500, items: { type: "string" }, description: "Only for refinement: existing node ids to remove explicitly." },
     }, ["title", "goal", "sourceSpine", "modules"]),
     // Runs before schema validation, so string-encoded nested values are healed
     // instead of failing validation before `execute` can explain anything.
@@ -537,16 +629,406 @@ function uploadedSources(path: LearningPath): readonly UploadedSourceReference[]
   return path.sourceSpine.supplements ?? [];
 }
 
+/** `start_course_scrape`: acknowledge a durable background course ingestion.
+ * The bulk crawl is deliberately not delegated through ordinary chat text: the
+ * supervisor owns restart/cancel/import and OpenCode owns the crawl workspace. */
+function startCourseScrapeTool(
+  ctx: PluginBackendContext,
+  options: ArchitectAgentOptions,
+): PluginAgentTool {
+  return {
+    name: COURSE_SCRAPE_ARCHITECT_TOOL_NAME,
+    description:
+      "Start a durable background full-course scrape/deep-read using OpenCode. Supply exactly one of url or sourceId. " +
+      "Use automatically before roadmap creation when the learner provides a course URL or presents an uploaded PDF/text as the course corpus. " +
+      "Returns immediately with a job id; do not wait synchronously or draft the final path until the background completion message arrives.",
+    parameters: objectSchema({
+      url: {
+        type: "string",
+        maxLength: 2_000,
+        description: "Public http(s) course URL to scrape recursively, including course-local subpages and depth-1 external links.",
+      },
+      sourceId: {
+        type: "string",
+        maxLength: 200,
+        description: "Uploaded sourceId to deep-read and split as a course corpus; use list_uploaded_sources for real ids.",
+      },
+      focus: {
+        type: "string",
+        maxLength: 4_000,
+        description: "Optional learner goal/background relevance notes for the scrape; never use it to omit required course material.",
+      },
+    }),
+    execute: async (_toolCallId, rawParams, signal) => {
+      assertLive(ctx, signal);
+      if (!options.courseScraper) return errorResult("Course scraping is not available in this activation.");
+      const chatId = options.activeChatId();
+      if (!chatId) return errorResult("No active Architect conversation is associated with this scrape request.");
+      try {
+        const params = readObject(rawParams);
+        const url = typeof params.url === "string" && params.url.trim() ? params.url.trim() : undefined;
+        const sourceId = typeof params.sourceId === "string" && params.sourceId.trim() ? params.sourceId.trim() : undefined;
+        const focus = typeof params.focus === "string" && params.focus.trim() ? params.focus.trim() : undefined;
+        const started = options.courseScraper.start({
+          architectChatId: chatId,
+          ...(url === undefined ? {} : { url }),
+          ...(sourceId === undefined ? {} : { sourceId }),
+          ...(focus === undefined ? {} : { focus }),
+        });
+        const result = {
+          jobId: started.job.id,
+          status: started.job.status,
+          deduplicated: started.deduplicated,
+          input: started.job.input,
+        };
+        return textResult(
+          result,
+          `Course scrape ${started.deduplicated ? "already running" : "started"} in the background (job ${started.job.id}). ` +
+            "Do not finalize the learning path yet. You may discuss the learner's goal or gather missing context, but wait for the completion/failure notification before source-grounded roadmap design.",
+        );
+      } catch (error) {
+        if (error instanceof Error) return errorResult(error.message);
+        throw error;
+      }
+    },
+  };
+}
+
+function readPracticeTargetInput(value: unknown): PracticeTarget {
+  const record = readObject(value);
+  if (record.scope === "node") {
+    if (typeof record.nodeId !== "string" || !record.nodeId.trim()) throw new Error("target.nodeId must be a non-empty string.");
+    return { scope: "node", nodeId: record.nodeId.trim() };
+  }
+  if (record.scope === "module") {
+    if (typeof record.moduleId !== "string" || !record.moduleId.trim()) throw new Error("target.moduleId must be a non-empty string.");
+    if (typeof record.checkpointNodeId !== "string" || !record.checkpointNodeId.trim()) {
+      throw new Error("target.checkpointNodeId must be a non-empty string.");
+    }
+    return { scope: "module", moduleId: record.moduleId.trim(), checkpointNodeId: record.checkpointNodeId.trim() };
+  }
+  throw new Error('target.scope must be "node" or "module".');
+}
+
+function practiceExtractionOrError(options: ArchitectAgentOptions, jobId: string) {
+  if (!options.courseScraper) throw new Error("Course scraping is not available in this activation.");
+  return options.courseScraper.practiceExtraction(jobId);
+}
+
+function boundedMetadataText(value: string): string {
+  return value.length <= 240 ? value : `${value.slice(0, 240)}…`;
+}
+
+function boundedMetadataList(values: readonly string[] | undefined, limit = 3): readonly string[] | undefined {
+  return values?.slice(0, limit).map(boundedMetadataText);
+}
+
+function practiceSetMetadata(extraction: ReturnType<CourseScrapeManager["practiceExtraction"]>["extraction"]) {
+  return extraction.sets.map((set) => ({
+    setId: set.id,
+    title: set.title,
+    kind: set.kind,
+    ...(set.sectionLabel === undefined ? {} : { sectionLabel: set.sectionLabel }),
+    problemCount: set.problems.length,
+    problemLabels: set.problems.slice(0, 12).map((problem) => problem.label),
+    provenance: boundedMetadataList(set.provenance) ?? [],
+    provenanceOmitted: Math.max(0, set.provenance.length - 3),
+    ...(set.sourceUrls === undefined ? {} : {
+      sourceUrls: boundedMetadataList(set.sourceUrls) ?? [],
+      sourceUrlsOmitted: Math.max(0, set.sourceUrls.length - 3),
+    }),
+  }));
+}
+
+/** `list_course_scrape_practice_sets`: bounded extraction metadata for explicit mapping. */
+function listCourseScrapePracticeSetsTool(
+  ctx: PluginBackendContext,
+  options: ArchitectAgentOptions,
+): PluginAgentTool {
+  return {
+    name: "list_course_scrape_practice_sets",
+    description:
+      "List the structured practice/assignment/exam sets extracted by a completed course scrape. " +
+      "Returns bounded metadata only: set ids, titles, kinds, section labels, problem counts and provenance. " +
+      "Use these exact set ids when attaching the corpus after saving the learning path.",
+    parameters: objectSchema({
+      jobId: { type: "string", maxLength: 200, description: "The course scrape job id from start_course_scrape or its completion message." },
+    }, ["jobId"]),
+    execute: async (_toolCallId, rawParams, signal) => {
+      assertLive(ctx, signal);
+      try {
+        const params = readObject(rawParams);
+        if (typeof params.jobId !== "string" || !params.jobId.trim()) throw new Error("jobId must be a non-empty string.");
+        const extraction = practiceExtractionOrError(options, params.jobId.trim()).extraction;
+        const result = { jobId: params.jobId.trim(), setCount: extraction.sets.length, problemCount: extraction.problemCount, sets: practiceSetMetadata(extraction) };
+        return textResult(result, JSON.stringify(result));
+      } catch (error) {
+        if (error instanceof Error) return errorResult(error.message);
+        throw error;
+      }
+    },
+  };
+}
+
+function validateMappingsAgainstPath(
+  options: ArchitectAgentOptions,
+  pathId: string,
+  mappings: readonly { readonly setId: string; readonly target: PracticeTarget }[],
+  kinds: ReadonlyMap<string, PracticeSetKind>,
+): LearningPath {
+  const path = options.store.path(pathId);
+  if (!path) throw new Error(`Unknown learning path: ${pathId}`);
+  for (const mapping of mappings) {
+    const kind = kinds.get(mapping.setId);
+    if (!kind) continue;
+    const problem = practiceSetTargetError(path, kind, mapping.target);
+    if (problem) throw new Error(`Practice set ${mapping.setId}: ${problem}`);
+  }
+  return path;
+}
+
+function readMappingsInput(value: unknown): readonly { readonly setId: string; readonly target: PracticeTarget }[] {
+  if (!Array.isArray(value)) throw new Error("mappings must be an array.");
+  const seen = new Set<string>();
+  return value.map((entry, index) => {
+    const record = readObject(entry);
+    if (typeof record.setId !== "string" || !record.setId.trim()) throw new Error(`mappings[${index}].setId must be a non-empty string.`);
+    const setId = record.setId.trim();
+    if (seen.has(setId)) throw new Error(`mappings duplicates setId "${setId}".`);
+    seen.add(setId);
+    return { setId, target: readPracticeTargetInput(record.target) };
+  });
+}
+
+/** `attach_course_practice_corpus`: copy validated extraction into one saved course. */
+function attachCoursePracticeCorpusTool(
+  ctx: PluginBackendContext,
+  options: ArchitectAgentOptions,
+): PluginAgentTool {
+  return {
+    name: "attach_course_practice_corpus",
+    description:
+      "Attach the structured practice corpus from a completed scrape to a saved learning path. " +
+      "Call save_learning_path first so real module/node ids exist, then map every extracted set explicitly. " +
+      "Normal practice maps to a node; assignments/exams/mixed checks map to a module plus a checkpoint node inside it.",
+    parameters: objectSchema({
+      pathId: { type: "string", maxLength: 128 },
+      jobId: { type: "string", maxLength: 200 },
+      mappings: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            setId: { type: "string" },
+            target: {
+              type: "object",
+              properties: {
+                scope: { type: "string", enum: ["node", "module"] },
+                nodeId: { type: "string" },
+                moduleId: { type: "string" },
+                checkpointNodeId: { type: "string" },
+              },
+              required: ["scope"],
+              additionalProperties: false,
+            },
+          },
+          required: ["setId", "target"],
+          additionalProperties: false,
+        },
+      },
+    }, ["pathId", "jobId", "mappings"]),
+    execute: async (_toolCallId, rawParams, signal) => {
+      assertLive(ctx, signal);
+      if (!options.practiceCorpus) return errorResult("Practice corpus storage is not available in this activation.");
+      try {
+        const params = readObject(rawParams);
+        if (typeof params.pathId !== "string" || !params.pathId.trim()) throw new Error("pathId must be a non-empty string.");
+        if (typeof params.jobId !== "string" || !params.jobId.trim()) throw new Error("jobId must be a non-empty string.");
+        const pathId = params.pathId.trim();
+        const jobId = params.jobId.trim();
+        const mappings = readMappingsInput(params.mappings);
+        const extractionResult = practiceExtractionOrError(options, jobId);
+        validateMappingsAgainstPath(
+          options,
+          pathId,
+          mappings,
+          new Map(extractionResult.extraction.sets.map((set) => [set.id, set.kind] as const)),
+        );
+        const corpus = options.practiceCorpus.attachFromScrape({
+          pathId,
+          scrapeJobId: jobId,
+          extractionRoot: extractionResult.root,
+          extraction: extractionResult.extraction,
+          mappings,
+        });
+        options.onPracticeChanged?.(pathId, { jobId, attached: true });
+        const extractedIds = new Set(extractionResult.extraction.sets.map((set) => set.id));
+        const attachedSets = corpus.sets.filter((set) =>
+          set.origin.scrapeJobId === jobId && extractedIds.has(set.origin.extractionSetId));
+        const result = {
+          pathId,
+          jobId,
+          setCount: attachedSets.length,
+          problemCount: attachedSets.reduce((total, set) => total + set.problems.length, 0),
+          sets: attachedSets.map((set) => ({ corpusSetId: set.id, extractionSetId: set.origin.extractionSetId, title: set.title, kind: set.kind, problemCount: set.problems.length })),
+        };
+        return textResult(result, `Attached ${result.problemCount} structured practice problem(s) in ${result.setCount} set(s) to learning path ${pathId}. ` + JSON.stringify(result));
+      } catch (error) {
+        if (error instanceof Error) return errorResult(error.message);
+        throw error;
+      }
+    },
+  };
+}
+
+/** `remap_course_practice_set`: preserve progress while moving a set after refinement. */
+function remapCoursePracticeSetTool(
+  ctx: PluginBackendContext,
+  options: ArchitectAgentOptions,
+): PluginAgentTool {
+  return {
+    name: "remap_course_practice_set",
+    description:
+      "Remap one existing course practice set to a valid node, or to a module plus checkpoint node, without losing learner progress. " +
+      "Use after roadmap refinement when a set became unmapped.",
+    parameters: objectSchema({
+      pathId: { type: "string", maxLength: 128 },
+      setId: { type: "string", maxLength: 200 },
+      target: {
+        type: "object",
+        properties: {
+          scope: { type: "string", enum: ["node", "module"] },
+          nodeId: { type: "string" },
+          moduleId: { type: "string" },
+          checkpointNodeId: { type: "string" },
+        },
+        required: ["scope"],
+        additionalProperties: false,
+      },
+    }, ["pathId", "setId", "target"]),
+    execute: async (_toolCallId, rawParams, signal) => {
+      assertLive(ctx, signal);
+      if (!options.practiceCorpus) return errorResult("Practice corpus storage is not available in this activation.");
+      try {
+        const params = readObject(rawParams);
+        if (typeof params.pathId !== "string" || !params.pathId.trim()) throw new Error("pathId must be a non-empty string.");
+        if (typeof params.setId !== "string" || !params.setId.trim()) throw new Error("setId must be a non-empty string.");
+        const pathId = params.pathId.trim();
+        const setId = params.setId.trim();
+        const target = readPracticeTargetInput(params.target);
+        const existingSet = options.practiceCorpus.get(pathId)?.sets.find((candidate) => candidate.id === setId);
+        validateMappingsAgainstPath(
+          options,
+          pathId,
+          [{ setId, target }],
+          new Map(existingSet ? [[setId, existingSet.kind] as const] : []),
+        );
+        const corpus = options.practiceCorpus.updateSetTarget({ pathId, setId, target });
+        options.onPracticeChanged?.(pathId, { setId, remapped: true });
+        const set = corpus.sets.find((candidate) => candidate.id === setId);
+        const result = { pathId, setId, target, title: set?.title ?? null };
+        return textResult(result, `Remapped practice set ${setId}. ` + JSON.stringify(result));
+      } catch (error) {
+        if (error instanceof Error) return errorResult(error.message);
+        throw error;
+      }
+    },
+  };
+}
+
+/** `opencode_delegate`: delegate complex research, URL reading, codebase inspection,
+ * or command execution to an autonomous OpenCode ACP session when necessary. */
+function opencodeDelegateTool(
+  ctx: PluginBackendContext,
+  options: ArchitectAgentOptions,
+): PluginAgentTool {
+  return {
+    name: OPENCODE_ARCHITECT_TOOL_NAME,
+    description:
+      "Delegate a complex research or engineering task to an autonomous OpenCode ACP session. " +
+      "Use when you need to read web links/URLs, search documentation, inspect a local repository or files, " +
+      "or run commands/scripts to verify technical details. Returns sessionId, toolsUsed, and response.",
+    parameters: objectSchema(
+      {
+        task: {
+          type: "string",
+          minLength: 1,
+          maxLength: 20_000,
+          description: "Clear objective for OpenCode ACP, including any URLs, paths, or questions to verify.",
+        },
+        cwd: {
+          type: "string",
+          maxLength: 500,
+          description: "Optional working directory for OpenCode ACP; defaults to the configured workspace/cwd.",
+        },
+        sessionId: {
+          type: "string",
+          maxLength: 200,
+          description: "Optional OpenCode ACP sessionId from an earlier call to continue in the same session.",
+        },
+      },
+      ["task"],
+    ),
+    execute: async (_toolCallId, rawParams, signal) => {
+      assertLive(ctx, signal);
+      const acp = options.store.settings().opencodeAcp;
+      if (!acp?.enabled || !acp.enableForArchitect) {
+        return errorResult("OpenCode ACP delegation is disabled in Learning Paths Settings.");
+      }
+      try {
+        const params = readObject(rawParams);
+        if (typeof params.task !== "string" || params.task.trim().length === 0) {
+          throw new Error("task must be a non-empty string.");
+        }
+        const task = params.task.trim();
+        const cwd =
+          typeof params.cwd === "string" && params.cwd.trim().length > 0
+            ? params.cwd.trim()
+            : acp.cwd ?? process.cwd();
+        const sessionId =
+          typeof params.sessionId === "string" && params.sessionId.trim().length > 0
+            ? params.sessionId.trim()
+            : undefined;
+        const runner = options.runOpenCodeTask ?? runOpenCodeAcpTask;
+        const controller = new AbortController();
+        const onAbort = () => controller.abort();
+        ctx.signal.addEventListener("abort", onAbort, { once: true });
+        signal?.addEventListener("abort", onAbort, { once: true });
+        try {
+          const result = await runner({
+            prompt: task,
+            cwd,
+            permissionMode: acp.permissionMode,
+            ...(acp.command === undefined ? {} : { command: acp.command }),
+            ...(acp.model === undefined ? {} : { model: acp.model }),
+            ...(sessionId === undefined ? {} : { sessionId }),
+            signal: controller.signal,
+          });
+          return textResult(result, JSON.stringify(result));
+        } finally {
+          ctx.signal.removeEventListener("abort", onAbort);
+          signal?.removeEventListener("abort", onAbort);
+        }
+      } catch (error) {
+        if (error instanceof Error) return errorResult(error.message);
+        throw error;
+      }
+    },
+  };
+}
+
 /** Build the definition the host registers; exposed for lifecycle assertions. */
 export function buildArchitectDefinition(
   ctx: PluginBackendContext,
   model: ArchitectModelConfig,
   options: ArchitectAgentOptions,
 ): PluginAgentDefinition {
+  const settings = options.store.settings();
+  const acpEnabled = Boolean(settings.opencodeAcp?.enabled && settings.opencodeAcp.enableForArchitect);
   return {
     id: ARCHITECT_DEFINITION_ID,
     model: toModelSpec(model),
-    instructions: buildArchitectSystemPrompt({ settings: options.store.settings() }),
+    instructions: buildArchitectSystemPrompt({ settings }),
     maxTurns: ARCHITECT_MAX_TURNS,
     tools: [
       listUploadedSourcesTool(ctx, options),
@@ -554,6 +1036,15 @@ export function buildArchitectDefinition(
       getLearningPathTool(ctx, options),
       saveLearningPathTool(ctx, options),
       saveLearningPathTool(ctx, options, true),
+      ...(acpEnabled
+        ? [
+            startCourseScrapeTool(ctx, options),
+            listCourseScrapePracticeSetsTool(ctx, options),
+            attachCoursePracticeCorpusTool(ctx, options),
+            remapCoursePracticeSetTool(ctx, options),
+            opencodeDelegateTool(ctx, options),
+          ]
+        : []),
     ],
   };
 }

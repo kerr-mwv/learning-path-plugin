@@ -26,6 +26,11 @@ export interface StartChildSessionInput {
   readonly pathId: string;
   readonly nodeId: string;
   readonly kind: ChildSessionKind;
+  /** Optional exact structured practice focus; the backend validates access. */
+  readonly practiceFocus?: {
+    readonly setId: string;
+    readonly problemId?: string;
+  };
 }
 
 export interface AttachChildSessionInput {
@@ -68,6 +73,7 @@ export function createSessionLauncher(
         pathId: input.pathId,
         nodeId: input.nodeId,
         kind: input.kind,
+        ...(input.practiceFocus === undefined ? {} : { practiceFocus: input.practiceFocus }),
       });
       const created = await host.create({ title: prepared.title, kind: input.kind });
       if (!host.stageOpeningPrompt(created.chatId, prepared.prompt)) {

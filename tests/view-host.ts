@@ -30,6 +30,7 @@ import type {
   PluginView,
 } from "learnharness-plugin-api";
 import type { ChildSessionKind, ChildSessionLink, LearningPath, PluginSettings, ProgressionState, WorkspaceItem, WorkspaceManifest } from "../src/domain.ts";
+import type { CourseScrapeJobView } from "../src/topics.ts";
 import { exportLearningPath } from "../src/export.ts";
 import { buildChildSessionBrief } from "../src/framework.ts";
 import { resolvePivotSuggestion, updateErrorEntry } from "../src/session-links.ts";
@@ -64,6 +65,41 @@ export interface CallRecord {
   input: unknown;
 }
 
+
+export type PracticeStateFixture = "unattempted" | "attempted" | "solved" | "needs_review";
+export type PracticeTargetFixture =
+  | { readonly scope: "node"; readonly nodeId: string }
+  | { readonly scope: "module"; readonly moduleId: string; readonly checkpointNodeId: string };
+
+export interface PracticeAssetFixture {
+  readonly path: string;
+  readonly name: string;
+  readonly byteSize: number;
+  readonly reason: "large" | "unsupported";
+}
+
+export interface PracticeProblemFixture {
+  readonly id: string;
+  readonly label: string;
+  readonly state: PracticeStateFixture;
+  readonly stateNote?: string;
+  readonly promptMarkdown: string;
+  readonly solutionMarkdown?: string;
+  readonly hasSolution: boolean;
+  readonly assets?: readonly PracticeAssetFixture[];
+}
+
+export interface PracticeSetFixture {
+  readonly pathId: string;
+  readonly id: string;
+  readonly title: string;
+  readonly kind: "practice" | "assignment" | "exam";
+  readonly sectionLabel?: string;
+  readonly target: PracticeTargetFixture;
+  readonly provenance?: readonly string[];
+  readonly problems: readonly PracticeProblemFixture[];
+}
+
 export interface NativeChatFixture {
   readonly id: string;
   readonly title: string;
@@ -91,6 +127,8 @@ export interface ViewFixture {
   readonly conversations: Map<string, PluginAgentSnapshot>;
   readonly nativeChats: Map<string, NativeChatFixture>;
   readonly uploaded: { name: string; markdown: string }[];
+  readonly scrapes: CourseScrapeJobView[];
+  readonly practiceSets: PracticeSetFixture[];
   /** Replace the document conversion behavior for a test. */
   toMarkdown: (file: File) => Promise<{ name: string; markdown: string; notices: string[] }>;
   find(method: string, predicate?: (record: MountRecord) => boolean): MountRecord;
@@ -215,9 +253,11 @@ export interface FixtureOptions {
   conversations?: readonly PluginAgentSnapshot[];
   nativeChats?: readonly NativeChatFixture[];
   settings?: PluginSettings;
+  scrapes?: readonly CourseScrapeJobView[];
   /** Initial workspace items for the first fixture path, content verbatim; a
    * null content marks a source, which references the global library. */
   workspaceItems?: readonly { item: WorkspaceItem; content: string | null }[];
+  practiceSets?: readonly PracticeSetFixture[];
 }
 
 export function createViewFixture(options: FixtureOptions = {}): ViewFixture {
@@ -267,6 +307,8 @@ export function createViewFixture(options: FixtureOptions = {}): ViewFixture {
     conversations.set(snapshot.id, structuredClone(snapshot));
   }
   const uploaded: { name: string; markdown: string }[] = [];
+  const scrapes: CourseScrapeJobView[] = (options.scrapes ?? []).map((job) => structuredClone(job));
+  const practiceSets: PracticeSetFixture[] = (options.practiceSets ?? []).map((set) => structuredClone(set));
   const notificationListeners: ((event: { pluginId: string; topic: string; data?: unknown }) => void)[] = [];
   const resyncListeners: (() => void)[] = [];
   let sequence = 0;
@@ -434,6 +476,56 @@ export function createViewFixture(options: FixtureOptions = {}): ViewFixture {
     return { path: updated, link };
   }
 
+
+  function practiceCounts(problems: readonly PracticeProblemFixture[]): Record<PracticeStateFixture, number> {
+    const counts: Record<PracticeStateFixture, number> = { unattempted: 0, attempted: 0, solved: 0, needs_review: 0 };
+    for (const problem of problems) counts[problem.state] += 1;
+    return counts;
+  }
+
+  function practiceTargetUnmapped(path: LearningPath, target: PracticeTargetFixture): boolean {
+    if (target.scope === "node") {
+      return !path.modules.some((module) => module.nodes.some((node) => node.id === target.nodeId));
+    }
+    const module = path.modules.find((candidate) => candidate.id === target.moduleId);
+    const checkpoint = module?.nodes.find((node) => node.id === target.checkpointNodeId);
+    return !module || !checkpoint || checkpoint.type !== "checkpoint";
+  }
+
+  function practiceSummary(path: LearningPath, set: PracticeSetFixture) {
+    return {
+      id: set.id,
+      title: set.title,
+      kind: set.kind,
+      ...(set.sectionLabel === undefined ? {} : { sectionLabel: set.sectionLabel }),
+      target: structuredClone(set.target),
+      problemCount: set.problems.length,
+      counts: practiceCounts(set.problems),
+      provenance: set.provenance ?? [],
+      unmapped: practiceTargetUnmapped(path, set.target),
+    };
+  }
+
+  function findPracticeSet(pathId: string, setId: string) {
+    const foundPath = paths.get(pathId);
+    if (!foundPath) return null;
+    const set = practiceSets.find((candidate) => candidate.pathId === pathId && candidate.id === setId);
+    return set ? { path: foundPath, set } : null;
+  }
+
+  function practiceProblemView(problem: PracticeProblemFixture, includeSolution: boolean) {
+    return {
+      id: problem.id,
+      label: problem.label,
+      state: problem.state,
+      ...(problem.stateNote === undefined ? {} : { stateNote: problem.stateNote }),
+      promptMarkdown: problem.promptMarkdown,
+      ...(includeSolution && problem.solutionMarkdown !== undefined ? { solutionMarkdown: problem.solutionMarkdown } : {}),
+      hasSolution: problem.hasSolution,
+      assets: structuredClone(problem.assets ?? []),
+    };
+  }
+
   function call<T>(name: string, input?: unknown): Promise<T> {
     calls.push({ name, input });
     const value = (input ?? {}) as AnyProps;
@@ -592,6 +684,74 @@ export function createViewFixture(options: FixtureOptions = {}): ViewFixture {
           preservedChats: chats.size,
           knowledgeGraphRecordsChanged: 0,
         } as T);
+      }
+      case "practice.list": {
+        const found = paths.get(value.pathId);
+        if (!found) return Promise.reject(new Error(`Unknown path: ${String(value.pathId)}`));
+        return Promise.resolve({
+          sets: practiceSets
+            .filter((set) => set.pathId === found.id)
+            .map((set) => practiceSummary(found, set)),
+        } as T);
+      }
+      case "practice.worksheet": {
+        const located = findPracticeSet(String(value.pathId), String(value.setId));
+        if (!located) return Promise.reject(new Error(`Unknown practice set: ${String(value.setId)}`));
+        return Promise.resolve({
+          worksheet: {
+            set: practiceSummary(located.path, located.set),
+            problems: located.set.problems.map((problem) => practiceProblemView(problem, false)),
+          },
+        } as T);
+      }
+      case "practice.readProblem": {
+        const located = findPracticeSet(String(value.pathId), String(value.setId));
+        if (!located) return Promise.reject(new Error(`Unknown practice set: ${String(value.setId)}`));
+        const problem = located.set.problems.find((candidate) => candidate.id === value.problemId);
+        if (!problem) return Promise.reject(new Error(`Unknown practice problem: ${String(value.problemId)}`));
+        return Promise.resolve({ problem: practiceProblemView(problem, value.includeSolution === true) } as T);
+      }
+      case "practice.updateProblem": {
+        const located = findPracticeSet(String(value.pathId), String(value.setId));
+        if (!located) return Promise.reject(new Error(`Unknown practice set: ${String(value.setId)}`));
+        const index = located.set.problems.findIndex((candidate) => candidate.id === value.problemId);
+        if (index < 0) return Promise.reject(new Error(`Unknown practice problem: ${String(value.problemId)}`));
+        const state = value.state as PracticeStateFixture;
+        if (!["unattempted", "attempted", "solved", "needs_review"].includes(state)) {
+          return Promise.reject(new Error("state must be one of: unattempted, attempted, solved, needs_review."));
+        }
+        const previous = located.set.problems[index]!;
+        const nextProblems = [...located.set.problems];
+        nextProblems[index] = {
+          ...previous,
+          state,
+          ...(value.note === undefined ? {} : { stateNote: String(value.note) }),
+        };
+        const nextSet = { ...located.set, problems: nextProblems };
+        practiceSets[practiceSets.indexOf(located.set)] = nextSet;
+        return Promise.resolve({
+          problem: practiceProblemView(nextProblems[index]!, false),
+          counts: practiceCounts(nextProblems),
+          changed: previous.state !== state,
+        } as T);
+      }
+      case "practice.openAsset":
+        return Promise.resolve({ opened: true } as T);
+      case "scrapes.list": {
+        const chatId = value.architectChatId === undefined ? null : String(value.architectChatId);
+        return Promise.resolve({
+          scrapes: structuredClone(scrapes.filter((job) => chatId === null || job.architectChatIds.includes(chatId))),
+        } as T);
+      }
+      case "scrapes.cancel": {
+        const found = scrapes.find((job) => job.id === value.id);
+        if (!found) return Promise.reject(new Error(`Unknown course scrape job: ${String(value.id)}`));
+        if (found.status === "queued" || found.status === "running") {
+          (found as { status: string }).status = "cancelled";
+          (found as { completedAt?: string }).completedAt = "2026-02-01T00:00:00.000Z";
+          (found as { updatedAt: string }).updatedAt = "2026-02-01T00:00:00.000Z";
+        }
+        return Promise.resolve({ job: structuredClone(found) } as T);
       }
       case "architect.create": {
         sequence += 1;
@@ -1028,6 +1188,8 @@ export function createViewFixture(options: FixtureOptions = {}): ViewFixture {
     conversations,
     nativeChats,
     uploaded,
+    scrapes,
+    practiceSets,
     toMarkdown: async (file: File) => ({
       name: file.name,
       markdown: `# ${file.name}\n\nConverted text.`,
@@ -1076,6 +1238,17 @@ export function fire(element: HTMLElement, type: string): void {
   const event = element.ownerDocument.createEvent("Event");
   event.initEvent(type, true, false);
   element.dispatchEvent(event);
+}
+
+/** Open the first library card and wait for the course roadmap to load. */
+export async function openFirstPath(fixture: ViewFixture): Promise<void> {
+  if (fixture.root.querySelector(".lp-roadmap-screen:not([hidden]), .lp-lesson-screen:not([hidden]), .lp-practice-screen:not([hidden])")) return;
+  const card = fixture.root.querySelector<HTMLElement>(".lp-path-card");
+  assert.ok(card, "Missing library course card");
+  fire(card, "click");
+  await fixture.flush();
+  await fixture.flush();
+  await fixture.flush();
 }
 
 /** The roadmap card for one node: the path pane's real `<button>`. */

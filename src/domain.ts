@@ -288,6 +288,26 @@ export interface ArchitectPreferences {
   readonly thinkingLevel?: ThinkingLevelName;
 }
 
+/** Authority granted to delegated OpenCode ACP sessions. */
+export const OPENCODE_PERMISSION_MODES = ["full", "workspace", "read_only"] as const;
+export type OpenCodePermissionMode = (typeof OPENCODE_PERMISSION_MODES)[number];
+
+/** Configuration for delegating complex tasks to `opencode acp`. */
+export interface OpenCodeAcpSettings {
+  readonly enabled: boolean;
+  /** Optional binary name/path; omitted auto-detects `opencode` / `~/.opencode/bin/opencode`. */
+  readonly command?: string;
+  /** Optional default working directory; omitted uses path workspace or host cwd. */
+  readonly cwd?: string;
+  /** Optional OpenCode model config id (e.g. `provider/model`). */
+  readonly model?: string;
+  readonly permissionMode: OpenCodePermissionMode;
+  readonly enableForArchitect: boolean;
+  readonly enableForChildSessions: boolean;
+  /** Allow normal (unlinked) LearnHarness Teaching/Practice sessions to use OpenCode ACP. */
+  readonly enableForNormalSessions?: boolean;
+}
+
 export interface PluginSettings {
   /** Explicit per-node-type defaults; absent entries fall back to the catalog. */
   readonly artifactDefaults: Partial<Record<NodeType, ArtifactType>>;
@@ -297,6 +317,8 @@ export interface PluginSettings {
   readonly graphContextEnabled?: boolean;
   /** Experimental learner-first revisit of earlier relational maps; absent is off. */
   readonly mapRevisitEnabled?: boolean;
+  /** Experimental OpenCode ACP delegation for complex research, URLs, and code execution. */
+  readonly opencodeAcp?: OpenCodeAcpSettings;
 }
 
 export interface ValidationIssue {
@@ -792,11 +814,54 @@ function readPluginSettingsValue(value: unknown): PluginSettings {
   const mapRevisitEnabled = record.mapRevisitEnabled === undefined
     ? undefined
     : readBoolean(record.mapRevisitEnabled, `${path}.mapRevisitEnabled`);
+  const opencodeAcp = record.opencodeAcp === undefined
+    ? undefined
+    : readOpenCodeAcpSettings(record.opencodeAcp, `${path}.opencodeAcp`);
   return {
     artifactDefaults,
     ...(architect === undefined ? {} : { architect }),
     ...(graphContextEnabled === undefined ? {} : { graphContextEnabled }),
     ...(mapRevisitEnabled === undefined ? {} : { mapRevisitEnabled }),
+    ...(opencodeAcp === undefined ? {} : { opencodeAcp }),
+  };
+}
+
+function readOptionalTrimmed(value: unknown, path: string, max: number): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") fail(path, "must be a string");
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return undefined;
+  if (trimmed.length > max) fail(path, `must be at most ${max} characters`);
+  return trimmed;
+}
+
+function readOpenCodeAcpSettings(value: unknown, path: string): OpenCodeAcpSettings {
+  const record = readObject(value, path);
+  const enabled = record.enabled === undefined ? false : readBoolean(record.enabled, `${path}.enabled`);
+  const command = readOptionalTrimmed(record.command, `${path}.command`, 500);
+  const cwd = readOptionalTrimmed(record.cwd, `${path}.cwd`, 500);
+  const model = readOptionalTrimmed(record.model, `${path}.model`, 200);
+  const permissionMode = record.permissionMode === undefined
+    ? "full"
+    : readEnum(record.permissionMode, OPENCODE_PERMISSION_MODES, `${path}.permissionMode`);
+  const enableForArchitect = record.enableForArchitect === undefined
+    ? true
+    : readBoolean(record.enableForArchitect, `${path}.enableForArchitect`);
+  const enableForChildSessions = record.enableForChildSessions === undefined
+    ? true
+    : readBoolean(record.enableForChildSessions, `${path}.enableForChildSessions`);
+  const enableForNormalSessions = record.enableForNormalSessions === undefined
+    ? true
+    : readBoolean(record.enableForNormalSessions, `${path}.enableForNormalSessions`);
+  return {
+    enabled,
+    ...(command === undefined ? {} : { command }),
+    ...(cwd === undefined ? {} : { cwd }),
+    ...(model === undefined ? {} : { model }),
+    permissionMode,
+    enableForArchitect,
+    enableForChildSessions,
+    enableForNormalSessions,
   };
 }
 

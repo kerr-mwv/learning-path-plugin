@@ -30,6 +30,7 @@ import {
   MAX_PATH_TAG_LENGTH,
 } from "../domain.ts";
 import type { PathSummary } from "./path-hub.ts";
+import type { CourseScrapeJobView } from "../topics.ts";
 
 /** Trusted SVG markup for the card's icon-only host buttons (24×24
  * lucide-style line art, matching the hub's window-bar icons). */
@@ -56,6 +57,8 @@ export interface PathsOverviewOptions {
   /** Called once after a path deletion; the hub refetches (and reselects,
    * exactly as it does for every other paths-changed event). */
   pathsChanged(): void;
+  /** Optional close handler when the overview is collapsible. */
+  close?(): void;
 }
 
 /** paths.delete answers with what the one write removed — the Settings
@@ -68,7 +71,7 @@ interface DeleteResult {
 }
 
 export interface PathsOverview {
-  render(summaries: readonly PathSummary[], selectedPathId: string | null): void;
+  render(summaries: readonly PathSummary[], selectedPathId: string | null, scrapes?: readonly CourseScrapeJobView[]): void;
   dispose(): void;
 }
 
@@ -116,7 +119,7 @@ function distinctTags(summaries: readonly PathSummary[]): readonly string[] {
 /** The overview shows at most this many path cards at once, with an honest
  * pager between pages. Paging is presentation, not hiding: every path is
  * reachable, and the count line always reports the whole filtered set. */
-export const OVERVIEW_PAGE_SIZE = 5;
+export const OVERVIEW_PAGE_SIZE = 6;
 
 function countLabel(count: number, noun: string): string {
   return `${count} ${noun}${count === 1 ? "" : "s"}`;
@@ -305,6 +308,7 @@ export function createPathsOverview(
   root.setAttribute("aria-label", "Paths overview");
   container.append(root);
 
+  let headerHandles: PluginWidgetHandle<unknown>[] = [];
   let cardHandles: PluginWidgetHandle<unknown>[] = [];
   let disposed = false;
   let filterTag: string | null = null;
@@ -317,9 +321,12 @@ export function createPathsOverview(
 
   let sortKey: SortKey = DEFAULT_SORT;
   let latestSummaries: readonly PathSummary[] = [];
+  let latestScrapes: readonly CourseScrapeJobView[] = [];
+  let scrapeHost: HTMLElement | null = null;
   let cardsHost: HTMLElement | null = null;
   let countHost: HTMLElement | null = null;
   let pagerHost: HTMLElement | null = null;
+  let clearFiltersHost: HTMLElement | null = null;
 
   const clearCards = (): void => {
     for (const handle of cardHandles.reverse()) handle.dispose();
@@ -328,8 +335,13 @@ export function createPathsOverview(
 
   const clear = (): void => {
     clearCards();
+    for (const handle of headerHandles.reverse()) handle.dispose();
+    headerHandles = [];
+    scrapeHost = null;
     cardsHost = null;
     countHost = null;
+    pagerHost = null;
+    clearFiltersHost = null;
     root.replaceChildren();
   };
 
@@ -499,6 +511,31 @@ export function createPathsOverview(
           field.append(input);
           dialogRoot.append(field);
 
+          const existingTags = distinctTags(latestSummaries);
+          if (existingTags.length > 0) {
+            const suggestions = element(doc, "div", "lp-tag-suggestions");
+            suggestions.append(element(doc, "span", "lp-field-label", "Existing tags"));
+            const chips = element(doc, "div", "lp-tag-row");
+            for (const tag of existingTags) {
+              const chip = doc.createElement("button");
+              chip.type = "button";
+              chip.className = "lp-tag lp-tag-chip";
+              chip.textContent = tag;
+              chip.addEventListener("click", () => {
+                if (contentSignal.aborted) return;
+                const current = parseTagEntry(input.value).tags;
+                const exists = current.some((t) => t.toLowerCase() === tag.toLowerCase());
+                const next = exists
+                  ? current.filter((t) => t.toLowerCase() !== tag.toLowerCase())
+                  : [...current, tag];
+                input.value = next.join(", ");
+              });
+              chips.append(chip);
+            }
+            suggestions.append(chips);
+            dialogRoot.append(suggestions);
+          }
+
           const folderField = element(doc, "label", "lp-field");
           folderField.append(element(doc, "span", "lp-field-label", "Folder"));
           const folderInput = doc.createElement("input");
@@ -562,6 +599,18 @@ export function createPathsOverview(
             ctx.ui.mountButton(
               actions,
               {
+                label: "Cancel",
+                variant: "outline",
+                size: "sm",
+                onClick: () => close(),
+              },
+              { signal: contentSignal },
+            ),
+          );
+          dialogHandles.push(
+            ctx.ui.mountButton(
+              actions,
+              {
                 label: "Save tags",
                 variant: "default",
                 size: "sm",
@@ -600,6 +649,9 @@ export function createPathsOverview(
 
     const header = element(document, "header", "lp-path-card-header");
     button(header, summary.title, () => options.selectPath(summary.id), { variant: "link", size: "sm" });
+    if (selected) {
+      badge(header, "Active", "var(--chart-1, #6366f1)");
+    }
     cardRoot.append(header);
 
     // The whole card selects the path; the title button stays the accessible
@@ -734,6 +786,9 @@ export function createPathsOverview(
       sortKey,
     );
     count.textContent = `${visible.length} of ${latestSummaries.length} paths`;
+    renderScrapeCards();
+    const hasFilters = searchQuery.trim() !== "" || filterTag !== null || filterFolder !== "";
+    if (clearFiltersHost) clearFiltersHost.hidden = !hasFilters;
     if (visible.length === 0 && latestSummaries.length > 0) {
       pagerHost?.replaceChildren();
       cards.append(element(document, "p", "lp-empty-state", emptyMessage()));
@@ -798,12 +853,82 @@ export function createPathsOverview(
     }
   }
 
-  function render(summaries: readonly PathSummary[], selectedPathId: string | null): void {
+  function scrapeMatches(job: CourseScrapeJobView): boolean {
+    if (job.status !== "queued" && job.status !== "running") return false;
+    if (filterTag !== null) return false;
+    if (filterFolder !== "" && filterFolder !== UNFILED_FOLDER) return false;
+    const needle = searchQuery.trim().toLowerCase();
+    if (needle === "") return true;
+    return [job.courseTitle, job.input.label, job.input.sourceName]
+      .filter((value): value is string => typeof value === "string")
+      .some((value) => value.toLowerCase().includes(needle));
+  }
+
+  function scrapeStats(job: CourseScrapeJobView): string {
+    const parts = [`${job.iterations} iteration${job.iterations === 1 ? "" : "s"}`];
+    if (typeof job.stats?.pagesFetched === "number") parts.push(`${job.stats.pagesFetched} pages`);
+    if (typeof job.stats?.filesFetched === "number") parts.push(`${job.stats.filesFetched} files`);
+    if (typeof job.stats?.assetsDownloaded === "number") parts.push(`${job.stats.assetsDownloaded} assets`);
+    return parts.join(" · ");
+  }
+
+  function renderScrapeCards(): void {
+    if (!scrapeHost) return;
+    scrapeHost.replaceChildren();
+    const visible = latestScrapes.filter(scrapeMatches);
+    if (visible.length === 0) return;
+    const section = element(document, "section", "lp-overview-scrape-list");
+    section.append(element(document, "h2", "lp-sidebar-heading", `Scraping now (${visible.length})`));
+    const grid = element(document, "div", "lp-overview-cards lp-overview-scrape-cards");
+    for (const job of visible) {
+      const cardRoot = element(document, "article", "lp-scrape-card");
+      cardRoot.dataset.scrapeId = job.id;
+      const header = element(document, "header", "lp-path-card-header");
+      header.append(element(document, "strong", "lp-scrape-card-title", job.courseTitle ?? job.input.label));
+      badge(header, job.status === "queued" ? "Queued" : "Scraping", "var(--chart-3, #f59e0b)");
+      cardRoot.append(header);
+      cardRoot.append(element(document, "p", "lp-path-card-goal", job.input.label));
+      cardRoot.append(element(document, "p", "lp-muted", `${job.status === "queued" ? "Queued" : "Scraping"} · ${scrapeStats(job)} · unfiled until a roadmap is created`));
+      if (job.lastError) cardRoot.append(element(document, "p", "lp-muted", `Last retry: ${job.lastError}`));
+      grid.append(cardRoot);
+    }
+    section.append(grid);
+    scrapeHost.append(section);
+  }
+
+  function render(summaries: readonly PathSummary[], selectedPathId: string | null, scrapes: readonly CourseScrapeJobView[] = []): void {
     if (disposed || signal.aborted) return;
     latestSummaries = summaries;
+    latestScrapes = scrapes;
     clear();
 
-    root.append(element(document, "h2", "lp-pane-title", "Paths overview"));
+    const overviewHeader = element(document, "div", "lp-overview-header");
+    const overviewHeading = element(document, "div", "lp-overview-heading-group");
+    overviewHeading.append(element(document, "h2", "lp-pane-title", "Paths overview"));
+    countHost = element(document, "p", "lp-muted lp-overview-count");
+    countHost.setAttribute("aria-live", "polite");
+    overviewHeading.append(countHost);
+    overviewHeader.append(overviewHeading);
+    if (options.close) {
+      const closeHost = element(document, "span", "lp-button-host");
+      overviewHeader.append(closeHost);
+      headerHandles.push(
+        ctx.ui.mountButton(
+          closeHost,
+          {
+            label: "Close overview",
+            title: "Return to the active path roadmap",
+            variant: "ghost",
+            size: "xs",
+            onClick: () => {
+              if (!disposed && !signal.aborted) options.close?.();
+            },
+          },
+          { signal },
+        ),
+      );
+    }
+    root.append(overviewHeader);
 
     const controls = element(document, "div", "lp-overview-controls");
     // The box exists exactly when there is something to search.
@@ -833,39 +958,6 @@ export function createPathsOverview(
         ? null
         : filterFolder;
     const unfiledCount = summaries.filter((summary) => summary.folder === null).length;
-    const folderField = element(document, "label", "lp-path-field");
-    folderField.append(element(document, "span", "lp-field-label", "Folder"));
-    const folderSelect = element(document, "select", "lp-select lp-overview-folder");
-    folderSelect.setAttribute("aria-label", "Filter paths by folder");
-    const allFolders = element(document, "option", undefined, `All paths (${summaries.length})`);
-    allFolders.value = "";
-    folderSelect.append(allFolders);
-    const unfiled = element(document, "option", undefined, `Unfiled (${unfiledCount})`);
-    unfiled.value = UNFILED_FOLDER;
-    folderSelect.append(unfiled);
-    const addFolderOption = (path: string, depth: number, count: number): void => {
-      const option = element(
-        document,
-        "option",
-        undefined,
-        `${"\u00a0".repeat(depth * 3)}${folderLabel(path)} (${count})`,
-      );
-      option.value = path;
-      folderSelect.append(option);
-    };
-    for (const option of folderOptions) addFolderOption(option.path, option.depth, option.count);
-    if (heldFolder !== null) addFolderOption(heldFolder, 0, 0);
-    if (filterFolder !== "") {
-      const option = [...folderSelect.options].find((candidate) => candidate.value === filterFolder);
-      if (option) option.selected = true;
-    }
-    folderSelect.addEventListener("change", () => {
-      if (disposed || signal.aborted) return;
-      filterFolder = selectedValue(folderSelect);
-      renderResults(selectedPathId);
-    });
-    folderField.append(folderSelect);
-    controls.append(folderField);
 
     const tags = distinctTags(summaries);
     const counts = tagCounts(summaries);
@@ -922,16 +1014,65 @@ export function createPathsOverview(
     });
     sortField.append(sortSelect);
     controls.append(sortField);
+
+    clearFiltersHost = element(document, "span", "lp-button-host lp-overview-clear");
+    clearFiltersHost.hidden = true;
+    controls.append(clearFiltersHost);
+    headerHandles.push(
+      ctx.ui.mountButton(
+        clearFiltersHost,
+        {
+          label: "Clear filters",
+          variant: "ghost",
+          size: "xs",
+          onClick: () => {
+            if (disposed || signal.aborted) return;
+            searchQuery = "";
+            filterTag = null;
+            filterFolder = "";
+            render(latestSummaries, selectedPathId, latestScrapes);
+          },
+        },
+        { signal },
+      ),
+    );
     if (controls.childElementCount > 0) root.append(controls);
 
-    countHost = element(document, "p", "lp-muted lp-overview-count");
-    countHost.setAttribute("aria-live", "polite");
-    root.append(countHost);
+    const content = element(document, "div", "lp-overview-content");
+    const rail = element(document, "aside", "lp-overview-folder-rail");
+    rail.setAttribute("aria-label", "Folders");
+    rail.append(element(document, "div", "lp-sidebar-heading", "Folders"));
+    const railButton = (value: string, label: string, count: number, depth = 0): void => {
+      const item = element(document, "button", "lp-overview-folder-row");
+      item.type = "button";
+      item.style.setProperty("--lp-folder-depth", String(depth));
+      item.classList.toggle("lp-overview-folder-row-active", filterFolder === value);
+      item.setAttribute("aria-pressed", filterFolder === value ? "true" : "false");
+      item.append(
+        element(document, "span", "lp-overview-folder-name", label),
+        element(document, "small", undefined, `${count} path${count === 1 ? "" : "s"}`),
+      );
+      item.addEventListener("click", () => {
+        if (disposed || signal.aborted) return;
+        filterFolder = value;
+        render(latestSummaries, selectedPathId, latestScrapes);
+      });
+      rail.append(item);
+    };
+    railButton("", "All paths", summaries.length);
+    for (const option of folderOptions) railButton(option.path, folderLabel(option.path), option.count, option.depth);
+    if (heldFolder !== null) railButton(heldFolder, folderLabel(heldFolder), 0);
+    railButton(UNFILED_FOLDER, "Unfiled", unfiledCount);
+    content.append(rail);
 
+    const resultsColumn = element(document, "div", "lp-overview-results");
+    scrapeHost = element(document, "div", "lp-overview-scrape-host");
     cardsHost = element(document, "div", "lp-overview-cards");
-    root.append(cardsHost);
+    resultsColumn.append(scrapeHost, cardsHost);
     pagerHost = element(document, "div", "lp-overview-pager");
-    root.append(pagerHost);
+    resultsColumn.append(pagerHost);
+    content.append(resultsColumn);
+    root.append(content);
     renderResults(selectedPathId);
   }
 

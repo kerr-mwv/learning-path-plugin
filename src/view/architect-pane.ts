@@ -11,7 +11,7 @@
  * All handles are scoped to the per-mount `AbortSignal` and disposed on unmount.
  */
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { ArchitectProgress } from "../topics.ts";
+import type { ArchitectProgress, CourseScrapeJobView } from "../topics.ts";
 import type { LearningPath } from "../domain.ts";
 import type {
   PluginAgentSnapshot,
@@ -31,6 +31,8 @@ export interface ArchitectPane {
   /** Apply a change notification: when the committed history is unchanged
    * (`messageCount` matches), read only live progress; otherwise reload. */
   refresh(conversationId: string, messageCount?: number): Promise<void>;
+  /** Re-read scrape jobs associated with the open conversation. */
+  refreshScrapes(): Promise<void>;
   /** Adopt an already authoritative snapshot (from `architect.create/send/get`). */
   setConversation(snapshot: PluginAgentSnapshot | null): void;
   /** Open a conversation if needed, then send a plugin-authored prompt. */
@@ -40,6 +42,8 @@ export interface ArchitectPane {
   isNewDraft(): boolean;
   /** Convert and store one uploaded PDF/UTF-8 document (sources flow). */
   uploadFile(file: File): Promise<void>;
+  /** Update whether the pane's close button is shown (e.g. hidden on empty hub). */
+  setClosable?(closable: boolean): void;
   dispose(): void;
 }
 
@@ -55,6 +59,8 @@ export interface ArchitectPaneOptions {
    * `grounds` to the picked nodes; without a target the option is declined
    * with a status message instead of being silently disabled. */
   readonly uploadTarget?: () => ArchitectUploadTarget | null;
+  /** Optional close handler for the pane's header close button. */
+  readonly onClose?: () => void;
 }
 
 interface TextPart {
@@ -73,6 +79,37 @@ function requestId(): string {
 function errorMessage(error: unknown): string {
   if (error instanceof Error && error.message.trim()) return error.message;
   return typeof error === "string" && error.trim() ? error : "Unexpected error.";
+}
+
+function elapsedLabel(job: CourseScrapeJobView): string {
+  const start = Date.parse(job.startedAt ?? job.createdAt);
+  const end = job.completedAt === undefined ? Date.now() : Date.parse(job.completedAt);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return "elapsed unknown";
+  const seconds = Math.floor((end - start) / 1000);
+  if (seconds < 60) return `${seconds}s elapsed`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ${seconds % 60}s elapsed`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours}h ${minutes % 60}m elapsed`;
+}
+
+function scrapeStateLabel(job: CourseScrapeJobView): string {
+  if (job.status === "queued") return "queued";
+  if (job.status === "running") return "scraping";
+  if (job.status === "succeeded") return "completed";
+  if (job.status === "failed") return "failed";
+  return "cancelled";
+}
+
+function scrapeStatsLabel(job: CourseScrapeJobView): string {
+  const stats = job.stats;
+  if (!stats) return `${job.iterations} OpenCode iteration${job.iterations === 1 ? "" : "s"}`;
+  const parts = [`${job.iterations} iteration${job.iterations === 1 ? "" : "s"}`];
+  if (typeof stats.pagesFetched === "number") parts.push(`${stats.pagesFetched} pages`);
+  if (typeof stats.filesFetched === "number") parts.push(`${stats.filesFetched} files`);
+  if (typeof stats.externalFetched === "number") parts.push(`${stats.externalFetched} external`);
+  if (typeof stats.assetsDownloaded === "number") parts.push(`${stats.assetsDownloaded} assets`);
+  return parts.join(" · ");
 }
 
 function messageText(message: unknown): string | null {
@@ -114,12 +151,21 @@ export function createArchitectPane(
   root.setAttribute("aria-label", "Path Architect");
 
   const headingRow = element(document, "div", "lp-pane-heading");
-  headingRow.append(element(document, "h2", "lp-pane-title", "Path Architect"));
+  const headingTitleGroup = element(document, "div", "lp-pane-heading-main");
+  headingTitleGroup.append(element(document, "h2", "lp-pane-title", "Path Architect"));
   const status = element(document, "p", "lp-architect-status");
   status.setAttribute("role", "status");
   status.setAttribute("aria-live", "polite");
-  headingRow.append(status);
+  headingTitleGroup.append(status);
+  headingRow.append(headingTitleGroup);
+  const closeHost = element(document, "span", "lp-button-host");
+  closeHost.hidden = !options.onClose;
+  headingRow.append(closeHost);
   root.append(headingRow);
+
+  const scrapeStrip = element(document, "div", "lp-scrape-strip");
+  scrapeStrip.hidden = true;
+  root.append(scrapeStrip);
 
   const log = element(document, "div", "lp-chat-log");
   log.setAttribute("aria-label", "Architect conversation");
@@ -167,6 +213,10 @@ export function createArchitectPane(
   let liveHandles: PluginWidgetHandle<unknown>[] = [];
   let renderedHistoryKey: string | null = null;
   let historyTurns = 0;
+  let scrapeJobs: CourseScrapeJobView[] = [];
+  let scrapeHandles: PluginWidgetHandle<unknown>[] = [];
+  let scrapeLoadVersion = 0;
+  let scrapeError: string | null = null;
   let disposed = false;
   let loadVersion = 0;
   let newDraft = false;
@@ -174,6 +224,21 @@ export function createArchitectPane(
    * corpus flow) or the workspace filing flow. */
   let uploadMode: "sources" | "workspace" = "sources";
 
+  const closeButton = options.onClose
+    ? ctx.ui.mountButton(
+        closeHost,
+        {
+          label: "Close Architect",
+          title: "Hide the Path Architect pane",
+          variant: "ghost",
+          size: "xs",
+          onClick: () => {
+            if (!signal.aborted && !disposed) options.onClose?.();
+          },
+        },
+        { signal },
+      )
+    : null;
   const uploadButton = ctx.ui.mountButton(
     uploadHost,
     {
@@ -305,6 +370,113 @@ export function createArchitectPane(
     for (const handle of handles.reverse()) handle.dispose();
   }
 
+  function visibleScrapeJobs(): CourseScrapeJobView[] {
+    const active = scrapeJobs.filter((job) => job.status === "queued" || job.status === "running");
+    const latestTerminal = scrapeJobs
+      .filter((job) => job.status !== "queued" && job.status !== "running")
+      .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))[0];
+    return [...active, ...(latestTerminal ? [latestTerminal] : [])]
+      .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+  }
+
+  function renderScrapes(): void {
+    if (disposed || signal.aborted) return;
+    disposeHandles(scrapeHandles);
+    scrapeHandles = [];
+    scrapeStrip.replaceChildren();
+    const jobs = visibleScrapeJobs();
+    scrapeStrip.hidden = jobs.length === 0 && !scrapeError;
+    if (scrapeError) {
+      scrapeStrip.append(element(document, "p", "lp-scrape-error", scrapeError));
+      return;
+    }
+    for (const job of jobs) {
+      const card = element(document, "article", `lp-scrape-job lp-scrape-${job.status}`);
+      const head = element(document, "div", "lp-scrape-job-head");
+      const title = element(document, "strong", "lp-scrape-title", job.courseTitle ?? job.input.label);
+      title.title = job.input.label;
+      head.append(title);
+      head.append(element(document, "span", "lp-scrape-state", scrapeStateLabel(job)));
+      card.append(head);
+      const meta = element(document, "p", "lp-scrape-meta");
+      const elapsed = element(document, "span", "lp-scrape-elapsed", elapsedLabel(job));
+      elapsed.dataset.scrapeElapsed = job.id;
+      meta.append(elapsed, document.createTextNode(` · ${scrapeStatsLabel(job)}`));
+      card.append(meta);
+      if (job.importedSources?.length) {
+        card.append(element(
+          document,
+          "p",
+          "lp-scrape-meta",
+          `Imported ${job.importedSources.length} source${job.importedSources.length === 1 ? "" : "s"}.`,
+        ));
+      }
+      if (job.error) card.append(element(document, "p", "lp-scrape-error", job.error));
+      else if (job.lastError && (job.status === "queued" || job.status === "running")) {
+        card.append(element(document, "p", "lp-scrape-warning", `Last retry: ${job.lastError}`));
+      }
+      for (const warning of (job.warnings ?? []).slice(0, 2)) {
+        card.append(element(document, "p", "lp-scrape-warning", warning));
+      }
+      if (job.status === "queued" || job.status === "running") {
+        const cancelHost = element(document, "span", "lp-button-host lp-scrape-cancel");
+        card.append(cancelHost);
+        scrapeHandles.push(ctx.ui.mountButton(
+          cancelHost,
+          {
+            label: "Cancel scrape",
+            variant: "outline",
+            size: "xs",
+            onClick: () => {
+              void cancelScrape(job.id);
+            },
+          },
+          { signal },
+        ));
+      }
+      scrapeStrip.append(card);
+    }
+  }
+
+  async function cancelScrape(id: string): Promise<void> {
+    if (disposed || signal.aborted) return;
+    scrapeError = null;
+    try {
+      await ctx.call("scrapes.cancel", { id, requestId: requestId() });
+      if (disposed || signal.aborted) return;
+      await refreshScrapes();
+    } catch (problem) {
+      if (disposed || signal.aborted) return;
+      scrapeError = `Could not cancel the scrape: ${errorMessage(problem)}`;
+      renderScrapes();
+    }
+  }
+
+  async function refreshScrapes(): Promise<void> {
+    if (disposed || signal.aborted) return;
+    const conversationId = conversation?.id;
+    const version = ++scrapeLoadVersion;
+    if (!conversationId) {
+      scrapeJobs = [];
+      scrapeError = null;
+      renderScrapes();
+      return;
+    }
+    try {
+      const result = await ctx.call<{ scrapes: CourseScrapeJobView[] }>("scrapes.list", {
+        architectChatId: conversationId,
+      });
+      if (disposed || signal.aborted || version !== scrapeLoadVersion) return;
+      scrapeJobs = [...result.scrapes];
+      scrapeError = null;
+      renderScrapes();
+    } catch (problem) {
+      if (disposed || signal.aborted || version !== scrapeLoadVersion) return;
+      scrapeError = `Could not load course scrape status: ${errorMessage(problem)}`;
+      renderScrapes();
+    }
+  }
+
   function clearMessages(): void {
     disposeHandles(historyHandles);
     disposeHandles(liveHandles);
@@ -407,6 +579,8 @@ export function createArchitectPane(
 
   function renderMessages(): void {
     if (disposed || signal.aborted) return;
+    const distanceFromBottom = log.scrollHeight - log.scrollTop - log.clientHeight;
+    const shouldStickBottom = distanceFromBottom < 48 || log.scrollHeight === 0;
     // Committed messages are append-only, so id + count identifies the history.
     const key = conversation ? `${conversation.id}:${conversation.messages.length}` : "";
     if (key !== renderedHistoryKey) {
@@ -415,6 +589,9 @@ export function createArchitectPane(
     }
     const liveTurns = renderLive();
     emptyChat.hidden = historyTurns + liveTurns > 0;
+    if (shouldStickBottom && log.scrollHeight > 0) {
+      log.scrollTop = log.scrollHeight;
+    }
   }
 
   function setConversation(snapshot: PluginAgentSnapshot | null): void {
@@ -425,6 +602,7 @@ export function createArchitectPane(
     renderMessages();
     renderStatus();
     updateComposer();
+    void refreshScrapes();
   }
 
   function startNew(): void {
@@ -717,10 +895,23 @@ export function createArchitectPane(
             error.setAttribute("role", "alert");
             error.hidden = true;
 
+            const actions = element(dialogDocument, "div", "lp-dialog-actions");
+            const cancelHost = element(dialogDocument, "span", "lp-button-host");
             const saveHost = element(dialogDocument, "span", "lp-button-host");
-            root.append(error, saveHost);
+            actions.append(cancelHost, saveHost);
+            root.append(error, actions);
             content.append(root);
 
+            const cancel = ctx.ui.mountButton(
+              cancelHost,
+              {
+                label: "Cancel",
+                variant: "outline",
+                size: "sm",
+                onClick: () => close(),
+              },
+              { signal: contentSignal },
+            );
             const save = ctx.ui.mountButton(
               saveHost,
               {
@@ -752,6 +943,7 @@ export function createArchitectPane(
               { signal: contentSignal },
             );
             return () => {
+              cancel.dispose();
               save.dispose();
               root.remove();
               // The dialog chrome's own close is the cancel path: this fires
@@ -782,22 +974,44 @@ export function createArchitectPane(
   renderMessages();
   renderStatus();
 
+  // Progress counters arrive through backend events; elapsed time is purely
+  // derived, so update its text nodes in place without remounting buttons.
+  const scrapeTicker = setInterval(() => {
+    if (disposed || signal.aborted) return;
+    if (!scrapeJobs.some((job) => job.status === "queued" || job.status === "running")) return;
+    for (const node of scrapeStrip.querySelectorAll<HTMLElement>("[data-scrape-elapsed]")) {
+      const job = scrapeJobs.find((candidate) => candidate.id === node.dataset.scrapeElapsed);
+      if (job) node.textContent = elapsedLabel(job);
+    }
+  }, 1_000);
+  signal.addEventListener("abort", () => clearInterval(scrapeTicker), { once: true });
+
   return {
     element: root,
     startNew,
     load,
     refresh,
+    refreshScrapes,
     setConversation,
     discuss,
     conversationId: () => conversation?.id ?? null,
     isNewDraft: () => newDraft,
     uploadFile,
+    setClosable(closable: boolean) {
+      if (disposed || signal.aborted) return;
+      closeHost.hidden = !closable || !options.onClose;
+    },
     dispose() {
       if (disposed) return;
       disposed = true;
+      clearInterval(scrapeTicker);
       fileInput.removeEventListener("change", onFileChange);
       clearMessages();
+      disposeHandles(scrapeHandles);
+      scrapeHandles = [];
+      closeButton?.dispose();
       uploadButton.dispose();
+      workspaceUploadButton.dispose();
       composerHandle?.dispose();
       composerHandle = null;
       root.remove();

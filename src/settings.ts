@@ -33,6 +33,8 @@ import type {
   ArchitectPreferences,
   ArtifactType,
   NodeType,
+  OpenCodeAcpSettings,
+  OpenCodePermissionMode,
   PluginSettings,
   ThinkingLevelName,
 } from "./domain.ts";
@@ -164,6 +166,16 @@ export function mountSettingsPage(
   const mapHost = element(document, "div", "lp-settings-rows");
   mapSection.append(mapHost);
 
+  const opencodeSection = section(
+    document,
+    root,
+    "OpenCode ACP agency (experimental)",
+    "Off by default. Lets the Path Architect, linked Teaching/Practice sessions, and optionally normal LearnHarness chats delegate complex research, web links, codebase inspection, and command execution to an `opencode acp` session when necessary.",
+  );
+  const opencodeRowsHost = element(document, "div", "lp-settings-rows");
+  const opencodeFieldsHost = element(document, "div", "lp-opencode-fields");
+  opencodeSection.append(opencodeRowsHost, opencodeFieldsHost);
+
   const architectSection = section(
     document,
     root,
@@ -191,6 +203,12 @@ export function mountSettingsPage(
   let graphSaving = false;
   let mapRows: PluginWidgetHandle<PluginSettingsSchema> | null = null;
   let mapSaving = false;
+  let opencodeRows: PluginWidgetHandle<PluginSettingsSchema> | null = null;
+  let opencodeSaving = false;
+  let opencodeHandles: PluginWidgetHandle<unknown>[] = [];
+  let probeStatusText: string | null = null;
+  let probeStatusKind: "info" | "error" = "info";
+  let probedModels: readonly { readonly value: string; readonly name: string }[] = [];
   let architectHandles: PluginWidgetHandle<unknown>[] = [];
   let pathHandles: PluginWidgetHandle<unknown>[] = [];
   const dialogs: PluginWidgetHandle<PluginDialogProps>[] = [];
@@ -205,6 +223,12 @@ export function mountSettingsPage(
     status.hidden = message === null;
     delete status.dataset.state;
     if (message !== null) status.dataset.state = kind;
+  }
+
+  function clearOpencodeFields(): void {
+    for (const handle of opencodeHandles.reverse()) handle.dispose();
+    opencodeHandles = [];
+    opencodeFieldsHost.replaceChildren();
   }
 
   function clearArchitect(): void {
@@ -311,6 +335,246 @@ export function mountSettingsPage(
     }];
     if (mapRows) mapRows.update({ rows });
     else mapRows = ctx.ui.mountSettingsRows(mapHost, { rows }, { signal });
+  }
+
+  function currentOpencodeAcp(): OpenCodeAcpSettings {
+    return (
+      settings.opencodeAcp ?? {
+        enabled: false,
+        permissionMode: "full",
+        enableForArchitect: true,
+        enableForChildSessions: true,
+        enableForNormalSessions: true,
+      }
+    );
+  }
+
+  async function saveOpenCodeAcp(next: OpenCodeAcpSettings): Promise<void> {
+    if (opencodeSaving) return;
+    opencodeSaving = true;
+    renderOpencodeSection();
+    try {
+      await saveSettings({ ...settings, opencodeAcp: next });
+    } finally {
+      opencodeSaving = false;
+      renderOpencodeSection();
+    }
+  }
+
+  async function updateOpencodeAcp(patch: Partial<OpenCodeAcpSettings>): Promise<void> {
+    await saveOpenCodeAcp({ ...currentOpencodeAcp(), ...patch });
+  }
+
+  function renderOpencodeSection(): void {
+    if (disposed || signal.aborted) return;
+    const acp = currentOpencodeAcp();
+    const rows: PluginSettingsRow[] = [
+      {
+        key: "opencode-acp-enabled",
+        type: "toggle",
+        label: "Enable OpenCode ACP delegation",
+        description: "Expose delegation tools so agents can launch `opencode acp` for links, search, file inspection, and complex execution.",
+        value: acp.enabled,
+        disabled: opencodeSaving,
+        onChange: (value: boolean) => updateOpencodeAcp({ enabled: value }),
+      },
+      ...(acp.enabled
+        ? [
+            {
+              key: "opencode-acp-architect",
+              type: "toggle" as const,
+              label: "Allow Path Architect to use OpenCode ACP",
+              description: "Adds `start_course_scrape` and `opencode_delegate` to the Path Architect. Full-course scrapes always run with full OpenCode access.",
+              value: acp.enableForArchitect,
+              disabled: opencodeSaving,
+              onChange: (value: boolean) => updateOpencodeAcp({ enableForArchitect: value }),
+            },
+            {
+              key: "opencode-acp-child",
+              type: "toggle" as const,
+              label: "Allow linked Teaching & Practice chats to use OpenCode ACP",
+              description: "Adds `learning_path_opencode_delegate` to linked tutor and practice turns.",
+              value: acp.enableForChildSessions,
+              disabled: opencodeSaving,
+              onChange: (value: boolean) => updateOpencodeAcp({ enableForChildSessions: value }),
+            },
+            {
+              key: "opencode-acp-normal",
+              type: "toggle" as const,
+              label: "Allow normal (unlinked) LearnHarness chats to use OpenCode ACP",
+              description: "Adds `learning_path_opencode_delegate` to regular Teaching & Practice chats even when not linked to a Learning Path.",
+              value: acp.enableForNormalSessions !== false,
+              disabled: opencodeSaving,
+              onChange: (value: boolean) => updateOpencodeAcp({ enableForNormalSessions: value }),
+            },
+            {
+              key: "opencode-acp-permission",
+              type: "dropdown" as const,
+              label: "Permission authority",
+              description: "How `session/request_permission` prompts from OpenCode ACP are answered automatically.",
+              value: acp.permissionMode,
+              disabled: opencodeSaving,
+              options: [
+                { value: "full", label: "Full unrestricted agency (auto-approve all)" },
+                { value: "workspace", label: "Workspace-scoped (reads/web + cwd actions)" },
+                { value: "read_only", label: "Read-only research (reads/web only)" },
+              ],
+              onChange: (value: string) =>
+                updateOpencodeAcp({ permissionMode: value as OpenCodePermissionMode }),
+            },
+          ]
+        : []),
+    ];
+    if (opencodeRows) opencodeRows.update({ rows });
+    else opencodeRows = ctx.ui.mountSettingsRows(opencodeRowsHost, { rows }, { signal });
+
+    clearOpencodeFields();
+    if (!acp.enabled) return;
+
+    const commandField = element(document, "label", "lp-field");
+    commandField.append(element(document, "span", "lp-field-label", "OpenCode executable (optional)"));
+    const commandInput = element(document, "input", "lp-input");
+    commandInput.type = "text";
+    commandInput.placeholder = "Auto-detect (opencode or ~/.opencode/bin/opencode)";
+    commandInput.value = acp.command ?? "";
+    commandInput.setAttribute("aria-label", "OpenCode executable");
+    commandField.append(commandInput);
+
+    const cwdField = element(document, "label", "lp-field");
+    cwdField.append(element(document, "span", "lp-field-label", "Default working directory (optional)"));
+    const cwdInput = element(document, "input", "lp-input");
+    cwdInput.type = "text";
+    cwdInput.placeholder = "Default (host working directory)";
+    cwdInput.value = acp.cwd ?? "";
+    cwdInput.setAttribute("aria-label", "OpenCode working directory");
+    cwdField.append(cwdInput);
+
+    const modelField = element(document, "label", "lp-field");
+    modelField.append(element(document, "span", "lp-field-label", "OpenCode model (optional)"));
+    const modelInput = element(document, "input", "lp-input");
+    modelInput.type = "text";
+    modelInput.placeholder = "e.g. devin/gemini-4-hydrogen (leave blank for OpenCode default)";
+    modelInput.value = acp.model ?? "";
+    modelInput.setAttribute("aria-label", "OpenCode model");
+    modelField.append(modelInput);
+
+    opencodeFieldsHost.append(commandField, cwdField, modelField);
+
+    if (probedModels.length > 0) {
+      const pickerField = element(document, "label", "lp-field");
+      pickerField.append(element(document, "span", "lp-field-label", "Detected OpenCode models"));
+      const select = element(document, "select", "lp-select");
+      select.setAttribute("aria-label", "Detected OpenCode models");
+      const blank = element(document, "option", undefined, "Select a detected model…");
+      blank.value = "";
+      select.append(blank);
+      for (const option of probedModels) {
+        const opt = element(document, "option", undefined, `${option.name} (${option.value})`);
+        opt.value = option.value;
+        if (option.value === acp.model) opt.selected = true;
+        select.append(opt);
+      }
+      select.addEventListener("change", () => {
+        if (select.value) modelInput.value = select.value;
+      });
+      pickerField.append(select);
+      opencodeFieldsHost.append(pickerField);
+    }
+
+    const actions = element(document, "div", "lp-opencode-actions");
+    const saveHost = element(document, "span", "lp-button-host");
+    const probeHost = element(document, "span", "lp-button-host");
+    actions.append(saveHost, probeHost);
+    opencodeFieldsHost.append(actions);
+
+    const probeNote = element(document, "p", "lp-settings-status");
+    probeNote.setAttribute("role", "status");
+    if (probeStatusText) {
+      probeNote.textContent = probeStatusText;
+      probeNote.dataset.state = probeStatusKind;
+    } else {
+      probeNote.hidden = true;
+    }
+    opencodeFieldsHost.append(probeNote);
+
+    opencodeHandles.push(
+      ctx.ui.mountButton(
+        saveHost,
+        {
+          label: "Save OpenCode options",
+          variant: "default",
+          size: "sm",
+          disabled: opencodeSaving,
+          onClick: () => {
+            const base = currentOpencodeAcp();
+            const cleaned: OpenCodeAcpSettings = {
+              enabled: base.enabled,
+              permissionMode: base.permissionMode,
+              enableForArchitect: base.enableForArchitect,
+              enableForChildSessions: base.enableForChildSessions,
+              enableForNormalSessions: base.enableForNormalSessions !== false,
+              ...(commandInput.value.trim() ? { command: commandInput.value.trim() } : {}),
+              ...(cwdInput.value.trim() ? { cwd: cwdInput.value.trim() } : {}),
+              ...(modelInput.value.trim() ? { model: modelInput.value.trim() } : {}),
+            };
+            void saveOpenCodeAcp(cleaned);
+          },
+        },
+        { signal },
+      ),
+    );
+
+    opencodeHandles.push(
+      ctx.ui.mountButton(
+        probeHost,
+        {
+          label: "Test OpenCode ACP",
+          variant: "outline",
+          size: "sm",
+          onClick: async () => {
+            if (disposed || signal.aborted) return;
+            probeStatusKind = "info";
+            probeStatusText = "Testing OpenCode ACP…";
+            renderOpencodeSection();
+            try {
+              const result = await ctx.call<{
+                available: boolean;
+                command: string | null;
+                agentName?: string;
+                agentVersion?: string;
+                currentModel?: string;
+                models: readonly { value: string; name: string }[];
+                error?: string;
+              }>("opencode.probe", {
+                ...(commandInput.value.trim() ? { command: commandInput.value.trim() } : {}),
+                ...(cwdInput.value.trim() ? { cwd: cwdInput.value.trim() } : {}),
+              });
+              if (disposed || signal.aborted) return;
+              if (result.available) {
+                probedModels = result.models;
+                probeStatusKind = "info";
+                probeStatusText =
+                  `Connected: ${result.agentName ?? "OpenCode"} ${result.agentVersion ?? ""}`.trim() +
+                  ` (${result.command})` +
+                  (result.models.length > 0 ? ` · ${result.models.length} models detected` : "") +
+                  (result.currentModel ? ` · default ${result.currentModel}` : "");
+              } else {
+                probedModels = [];
+                probeStatusKind = "error";
+                probeStatusText = result.error ?? "OpenCode ACP is unavailable.";
+              }
+            } catch (problem) {
+              if (disposed || signal.aborted) return;
+              probedModels = [];
+              probeStatusKind = "error";
+              probeStatusText = errorMessage(problem);
+            }
+            renderOpencodeSection();
+          },
+        },
+        { signal },
+      ),
+    );
   }
 
   function preferences(): ArchitectPreferences {
@@ -646,6 +910,7 @@ export function mountSettingsPage(
       renderArtifactRows();
       renderGraphRows();
       renderMapRows();
+      renderOpencodeSection();
       renderArchitect();
       return false;
     }
@@ -660,6 +925,7 @@ export function mountSettingsPage(
     renderArtifactRows();
     renderGraphRows();
     renderMapRows();
+    renderOpencodeSection();
     renderArchitect();
   }
 
@@ -678,6 +944,7 @@ export function mountSettingsPage(
       renderArtifactRows();
       renderGraphRows();
       renderMapRows();
+      renderOpencodeSection();
       renderArchitect();
       renderPaths();
       setStatus(null);
@@ -708,6 +975,7 @@ export function mountSettingsPage(
     offResync();
     for (const handle of dialogs.reverse()) handle.dispose();
     dialogs.length = 0;
+    clearOpencodeFields();
     clearArchitect();
     clearPaths();
     artifactRows?.dispose();
@@ -716,6 +984,8 @@ export function mountSettingsPage(
     graphRows = null;
     mapRows?.dispose();
     mapRows = null;
+    opencodeRows?.dispose();
+    opencodeRows = null;
     root.remove();
   };
 }

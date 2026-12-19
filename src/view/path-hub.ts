@@ -1,23 +1,24 @@
-/** Path Hub view.
+/** Path Hub view: library → course roadmap → focused lesson/practice screens.
  *
- * One plugin view with four cooperating surfaces:
- * - a header bar with path switcher, Create a Path, Refine Path and progress;
- * - the path pane: the module-lane roadmap (one lane per module, node cards,
- *   no arrows, dates or order pressure);
- * - the Architect chat pane (`mountStandardComposer` + `mountMarkdown`);
- * - the Node Inspector (pre-reading, artifact justification, progression and
- *   child-chat actions).
- *
- * Lifecycle: every widget, listener, timer-free async load and DOM node belongs
- * to the per-mount signal. Stale loads are fenced by a request token, and
- * `onNotification` / `onResync` re-read authoritative state instead of trusting
- * a notification payload as data.
+ * The screen controller owns navigation and data refresh. Focused management
+ * details stay in the existing inspector/workspace components; creation stays
+ * in the Architect drawer. Notifications are hints only and always refetch
+ * authoritative state.
  */
 import type {
   PluginFrontendContext,
   PluginWidgetHandle,
 } from "learnharness-plugin-api";
-import type { ArtifactType, ChildSessionKind, LearningPath, PathNode, PivotSuggestion, ProgressionState, WorkspaceManifest } from "../domain.ts";
+import type {
+  ArtifactType,
+  ChildSessionKind,
+  LearningPath,
+  PathNode,
+  PivotSuggestion,
+  ProgressionState,
+  WorkspaceManifest,
+  WorkspaceItemLink,
+} from "../domain.ts";
 import { triggerBrowserDownload } from "../export.ts";
 import type { ExportedLearningPath, ExportFormat } from "../export.ts";
 import { createSessionLauncher } from "../session-launcher.ts";
@@ -31,7 +32,14 @@ import {
   formatSourceAnchor,
   recommendedArtifactsFor,
 } from "../domain.ts";
-import { EVENT_ARCHITECT_CHANGED, EVENT_PATHS_CHANGED, EVENT_WORKSPACE_CHANGED } from "../topics.ts";
+import {
+  EVENT_ARCHITECT_CHANGED,
+  EVENT_PATHS_CHANGED,
+  EVENT_PRACTICE_CHANGED,
+  EVENT_SCRAPES_CHANGED,
+  EVENT_WORKSPACE_CHANGED,
+} from "../topics.ts";
+import type { CourseScrapeJobView } from "../topics.ts";
 import { createArchitectPane } from "./architect-pane.ts";
 import { createPathsOverview } from "./paths-overview.ts";
 import { createNodeInspector } from "./node-inspector.ts";
@@ -42,7 +50,6 @@ import type { PivotDecision } from "./pivot-banner.ts";
 import { openLinkExistingSessionDialog } from "./session-dialogs.ts";
 import { createWorkspacePane } from "./workspace-pane.ts";
 import type { AddNoteInput, AddSourceInput } from "./workspace-pane.ts";
-import type { WorkspaceItemLink } from "../domain.ts";
 import {
   NODE_TYPE_COLORS,
   NODE_TYPE_LABELS,
@@ -51,9 +58,7 @@ import {
   artifactLabel,
 } from "./labels.ts";
 
-/** The backend's `paths.list` projection; not a second full path payload.
- * Mirrored by the backend's own `summarize` and the test host: keep all three
- * in sync when a field is added. */
+/** The backend's `paths.list` projection; mirrored by the backend/test host. */
 export interface PathSummary {
   readonly id: string;
   readonly title: string;
@@ -62,15 +67,11 @@ export interface PathSummary {
   readonly moduleCount: number;
   readonly nodeCount: number;
   readonly sourceMode: "canonical" | "uploaded";
-  /** Spine titles for the overview card: canonical references or uploads. */
   readonly sourceTitles: readonly string[];
-  /** Ungated node-state inventory: honest counts, never a completion target. */
   readonly nodeStates: Readonly<Record<ProgressionState, number>>;
   readonly pendingPivotCount: number;
   readonly unresolvedErrorCount: number;
-  /** Learner-owned grouping tags; absent on old paths reads as none. */
   readonly tags: readonly string[];
-  /** The path's one folder home, or null when unfiled. */
   readonly folder: string | null;
   readonly architectChatId?: string | null;
 }
@@ -81,6 +82,48 @@ interface PathsListResult {
 
 interface PathResult {
   readonly path: LearningPath | null;
+}
+
+type PracticeState = "unattempted" | "attempted" | "solved" | "needs_review";
+type PracticeKind = "practice" | "assignment" | "exam";
+
+type PracticeTargetView =
+  | { readonly scope: "node"; readonly nodeId: string }
+  | { readonly scope: "module"; readonly moduleId: string; readonly checkpointNodeId: string };
+
+interface PracticeSetSummaryView {
+  readonly id: string;
+  readonly title: string;
+  readonly kind: PracticeKind;
+  readonly sectionLabel?: string;
+  readonly target: PracticeTargetView;
+  readonly problemCount: number;
+  readonly counts: Readonly<Record<PracticeState, number>>;
+  readonly provenance: readonly string[];
+  readonly unmapped: boolean;
+}
+
+interface PracticeAssetView {
+  readonly path: string;
+  readonly name: string;
+  readonly byteSize: number;
+  readonly reason: "large" | "unsupported";
+}
+
+interface PracticeProblemView {
+  readonly id: string;
+  readonly label: string;
+  readonly state: PracticeState;
+  readonly stateNote?: string;
+  readonly promptMarkdown: string;
+  readonly solutionMarkdown?: string;
+  readonly hasSolution: boolean;
+  readonly assets: readonly PracticeAssetView[];
+}
+
+interface PracticeWorksheetView {
+  readonly set: PracticeSetSummaryView;
+  readonly problems: readonly PracticeProblemView[];
 }
 
 function element<K extends keyof HTMLElementTagNameMap>(
@@ -95,24 +138,6 @@ function element<K extends keyof HTMLElementTagNameMap>(
   return node;
 }
 
-/** Trusted SVG markup for the window bar's icon-only host buttons (24×24
- * lucide-style line art, matching the ledger's kind icons). The label stays
- * the accessible name and the title the hover tooltip, so the bar reads at a
- * glance without hiding anything from hover or a screen reader. */
-const windowIcon = (paths: string): string =>
-  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
-
-/** Expand: arrows pointing to the four corners. */
-const EXPAND_ICON = windowIcon(
-  '<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>',
-);
-/** Restore: arrows pointing inward to the edges' midpoints. */
-const RESTORE_ICON = windowIcon(
-  '<path d="M8 3v3a2 2 0 0 1-2 2H3"/><path d="M21 8h-3a2 2 0 0 1-2-2V3"/><path d="M3 16h3a2 2 0 0 1 2 2v3"/><path d="M16 21v-3a2 2 0 0 1 2-2h3"/>',
-);
-/** Close: an X. */
-const CLOSE_ICON = windowIcon('<path d="M18 6 6 18"/><path d="m6 6 12 12"/>');
-
 function nodeById(path: LearningPath, nodeId: string | null): PathNode | null {
   if (!nodeId) return null;
   for (const module of path.modules) {
@@ -120,6 +145,10 @@ function nodeById(path: LearningPath, nodeId: string | null): PathNode | null {
     if (node) return node;
   }
   return null;
+}
+
+function moduleForNode(path: LearningPath, nodeId: string): LearningPath["modules"][number] | null {
+  return path.modules.find((module) => module.nodes.some((node) => node.id === nodeId)) ?? null;
 }
 
 function countNodes(path: LearningPath): { total: number; consolidated: number; inProgress: number } {
@@ -136,11 +165,41 @@ function countNodes(path: LearningPath): { total: number; consolidated: number; 
   return { total, consolidated, inProgress };
 }
 
+function describeError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function practiceNodeId(set: PracticeSetSummaryView): string {
+  return set.target.scope === "node" ? set.target.nodeId : set.target.checkpointNodeId;
+}
+
+function practiceStateLabel(state: PracticeState): string {
+  switch (state) {
+    case "unattempted": return "Unattempted";
+    case "attempted": return "Attempted";
+    case "solved": return "Solved";
+    case "needs_review": return "Needs review";
+  }
+}
+
+function practiceStateColor(state: PracticeState): string {
+  switch (state) {
+    case "unattempted": return "var(--muted-foreground, #71717a)";
+    case "attempted": return "var(--chart-3, #f59e0b)";
+    case "solved": return "var(--chart-4, #10b981)";
+    case "needs_review": return "var(--chart-6, #ef4444)";
+  }
+}
+
+function bytesLabel(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 /** Mount the Path Hub into a plugin view container and return its cleanup. */
 export interface PathHubOptions {
-  /** Test seam: inject the native session host so no network/storage is touched. */
   readonly sessionHost?: NativeSessionHost;
-  /** Test seam: observe or replace the browser download for an export. */
   readonly onExport?: (exported: ExportedLearningPath) => void;
 }
 
@@ -151,163 +210,110 @@ export function mountPathHub(
   options: PathHubOptions = {},
 ): () => void {
   const document = container.ownerDocument;
-  const root = element(document, "div", "lp-hub");
+  const root = element(document, "div", "lp-hub lp-course-hub");
   container.append(root);
-
-  const header = element(document, "header", "lp-header");
-  const titleBlock = element(document, "div", "lp-title-block");
-  const title = element(document, "h1", "lp-title", "Path Hub");
-  const goal = element(document, "p", "lp-goal");
-  titleBlock.append(title, goal);
-  header.append(titleBlock);
-
-  const headerActions = element(document, "div", "lp-header-actions");
-  const pathLabel = element(document, "label", "lp-path-field");
-  pathLabel.append(element(document, "span", "lp-field-label", "Learning path"));
-  const pathSelect = element(document, "select", "lp-select lp-path-select");
-  pathSelect.setAttribute("aria-label", "Learning path");
-  pathLabel.append(pathSelect);
-  headerActions.append(pathLabel);
-
-  const createHost = element(document, "span", "lp-button-host");
-  const refineHost = element(document, "span", "lp-button-host");
-  const exportHost = element(document, "span", "lp-button-host");
-  headerActions.append(createHost, refineHost, exportHost);
-  const summary = element(document, "p", "lp-progress-summary");
-  summary.setAttribute("aria-live", "polite");
-  headerActions.append(summary);
-  header.append(headerActions);
-  root.append(header);
 
   const hubError = element(document, "p", "lp-hub-error");
   hubError.setAttribute("role", "alert");
   hubError.hidden = true;
   root.append(hubError);
 
-  const body = element(document, "div", "lp-hub-body");
-  const overviewContainer = element(document, "section", "lp-overview-pane");
-  overviewContainer.setAttribute("aria-label", "Paths overview");
-  root.append(overviewContainer);
-  // The host tree widget is gone: this pane holds the module-lane roadmap, the
-  // one lens over the recorded structure.
-  const pathPane = element(document, "section", "lp-path-pane");
-  pathPane.setAttribute("aria-label", "Path roadmap");
-  const paneTitle = element(document, "h2", "lp-pane-title", "Path roadmap");
-  pathPane.append(paneTitle);
-  const roadmapHost = element(document, "div", "lp-roadmap-host");
-  roadmapHost.hidden = true;
-  const pathEmpty = element(
-    document,
-    "p",
-    "lp-empty-state",
-    "No learning paths yet. Use Create a Path to talk to the Architect.",
-  );
-  pathPane.append(roadmapHost, pathEmpty);
-  const architectContainer = element(document, "div", "lp-architect-pane");
-  body.append(pathPane, architectContainer);
-  root.append(body);
+  const libraryScreen = element(document, "section", "lp-screen lp-library-screen");
+  libraryScreen.setAttribute("aria-label", "Learning path library");
+  const libraryHeader = element(document, "div", "lp-library-top");
+  const libraryTitleBlock = element(document, "div");
+  const libraryTitle = element(document, "h1", "lp-course-page-title", "Learning Paths");
+  const librarySubtitle = element(document, "p", "lp-course-page-subtitle", "Courses organized by folder. Open one course roadmap at a time.");
+  libraryTitleBlock.append(libraryTitle, librarySubtitle);
+  const libraryActions = element(document, "div", "lp-course-actions");
+  const libraryCreateHost = element(document, "span", "lp-button-host");
+  libraryActions.append(libraryCreateHost);
+  libraryHeader.append(libraryTitleBlock, libraryActions);
+  const overviewContainer = element(document, "div", "lp-library-overview-host");
+  libraryScreen.append(libraryHeader, overviewContainer);
 
-  // The detailed view floats over the hub's right half, pinned to the top
-  // of the learner's viewport: the roadmap and the Architect conversation keep
-  // their width, and the inspector opens on node selection and closes on demand.
-  // The frame itself never scrolls: an inner scroller owns the overflow (so the
-  // title bar can auto-hide out of the way while scrolling down and come back
-  // on the way up). Dragging the bar moves the whole window (vertically and
-  // horizontally) away from its pinned spot; a drag grip on the left edge
-  // resizes it; an Expand toggle stretches it across the whole hub.
-  // One floating window, two tabs: the node details and the workspace ledger
-  // get exactly the same treatment — the window pins under the header, the
-  // drag grip resizes it, Expand stretches either tab across the hub, Close
-  // dismisses it. The ledger is a tab of the window the learner already
-  // works in, never a separate pane stacked underneath the details.
-  const inspectorContainer = element(document, "aside", "lp-inspector-pane");
-  inspectorContainer.setAttribute("aria-label", "Node details and workspace");
-  inspectorContainer.hidden = true;
-  const inspectorGrip = element(document, "div", "lp-inspector-grip");
-  inspectorGrip.setAttribute("aria-hidden", "true");
-  inspectorGrip.title = "Drag to resize · double-click to reset";
-  const inspectorScroll = element(document, "div", "lp-inspector-scroll");
-  const inspectorBar = element(document, "div", "lp-inspector-bar");
-  const inspectorTabs = element(document, "div", "lp-inspector-tabs");
-  const tabButton = (pressed: boolean, onClick: () => void): HTMLButtonElement => {
-    const tab = document.createElement("button");
-    tab.type = "button";
-    tab.className = "lp-tab";
-    tab.setAttribute("aria-pressed", pressed ? "true" : "false");
-    tab.addEventListener("click", () => {
-      if (!signal.aborted && !disposed) onClick();
-    });
-    return tab;
-  };
-  const detailsTab = tabButton(true, () => selectInspectorTab("details"));
-  detailsTab.textContent = "Node details";
-  const workspaceTab = tabButton(false, () => selectInspectorTab("workspace"));
-  // renderInspector carries the honest item count in the tab's own label.
-  workspaceTab.textContent = "Workspace ledger";
-  inspectorTabs.append(detailsTab, workspaceTab);
-  const inspectorBarActions = element(document, "span", "lp-inspector-bar-actions");
-  const inspectorExpandHost = element(document, "span", "lp-button-host");
-  const inspectorCloseHost = element(document, "span", "lp-button-host");
-  inspectorBarActions.append(inspectorExpandHost, inspectorCloseHost);
-  inspectorBar.append(inspectorTabs, inspectorBarActions);
-  inspectorScroll.append(inspectorBar);
-  // Tab contents share the window's scroller; exactly one is visible.
-  const inspectorDetails = element(document, "div", "lp-inspector-content");
-  const workspaceBody = element(document, "div", "lp-workspace-body");
-  workspaceBody.hidden = true;
-  inspectorScroll.append(inspectorDetails, workspaceBody);
-  inspectorContainer.append(inspectorGrip, inspectorScroll);
-  root.append(inspectorContainer);
+  const roadmapScreen = element(document, "section", "lp-screen lp-roadmap-screen");
+  roadmapScreen.setAttribute("aria-label", "Course roadmap");
+  roadmapScreen.hidden = true;
+
+  const lessonScreen = element(document, "section", "lp-screen lp-lesson-screen");
+  lessonScreen.setAttribute("aria-label", "Focused lesson");
+  lessonScreen.hidden = true;
+  const lessonBreadcrumbHost = element(document, "div", "lp-lesson-breadcrumb-host");
+  const lessonLayout = element(document, "div", "lp-lesson-layout");
+  const lessonRailHost = element(document, "aside", "lp-lesson-rail");
+  const lessonMain = element(document, "main", "lp-lesson-main");
+  const lessonHeroHost = element(document, "div", "lp-lesson-hero-host");
+  const lessonInspectorHost = element(document, "div", "lp-lesson-inspector-host");
+  lessonMain.append(lessonHeroHost, lessonInspectorHost);
+  lessonLayout.append(lessonRailHost, lessonMain);
+  lessonScreen.append(lessonBreadcrumbHost, lessonLayout);
+
+  const practiceScreen = element(document, "section", "lp-screen lp-practice-screen");
+  practiceScreen.setAttribute("aria-label", "Practice worksheet");
+  practiceScreen.hidden = true;
+
+  root.append(libraryScreen, roadmapScreen, lessonScreen, practiceScreen);
+
+  const architectDrawer = element(document, "aside", "lp-drawer lp-architect-drawer");
+  architectDrawer.setAttribute("aria-label", "Path Architect drawer");
+  architectDrawer.hidden = true;
+  const architectContainer = element(document, "div", "lp-architect-drawer-body");
+  architectDrawer.append(architectContainer);
+
+  const workspaceDrawer = element(document, "aside", "lp-drawer lp-workspace-drawer");
+  workspaceDrawer.setAttribute("aria-label", "Course workspace drawer");
+  workspaceDrawer.hidden = true;
+  const workspaceBar = element(document, "div", "lp-drawer-bar");
+  workspaceBar.append(element(document, "h2", "lp-pane-title", "Course Workspace"));
+  const workspaceCloseHost = element(document, "span", "lp-button-host");
+  workspaceBar.append(workspaceCloseHost);
+  const workspaceBody = element(document, "div", "lp-workspace-drawer-body lp-workspace-body");
+  workspaceDrawer.append(workspaceBar, workspaceBody);
+
+  root.append(architectDrawer, workspaceDrawer);
 
   let summaries: PathSummary[] = [];
   let path: LearningPath | null = null;
-  /** The selected path's workspace manifest, or null before the first item. */
   let workspace: WorkspaceManifest | null = null;
+  let practiceSets: PracticeSetSummaryView[] = [];
+  let scrapeJobs: CourseScrapeJobView[] = [];
   let selectedPathId: string | null = null;
   let selectedNodeId: string | null = null;
-  /** Window shape the learner controls: Expand stretches the window across
-   * the whole hub, and a dragged width (null = the measured default half)
-   * survives re-renders and background refreshes. */
-  let inspectorExpanded = false;
-  let inspectorWidth: number | null = null;
-  /** The learner dragged the window off its pinned spot (px offsets from the
-   * measured default); null until the first bar drag, and a double-click on
-   * the bar resets it. The offset survives refreshes and re-pinning. */
-  let inspectorOffset: { x: number; y: number } | null = null;
-  /** Last inspector scroll offset and node: scrolling down fades the title bar
-   * out of the way, and switching nodes rewinds to the top with it visible. */
-  let inspectorScrollTop = 0;
-  let lastInspectorNodeId: string | null = null;
-  /** The learner closed the detailed view; refreshes keep it closed. */
-  let nodeDeselected = false;
-  /** Which tab of the floating window is in view. The ledger tab survives
-   * refreshes and node switches (the ledger is for the path, not one node);
-   * a closed window or a new path resets to the details tab. */
-  let inspectorTab: "details" | "workspace" = "details";
-  /** Whether the Architect pane is visible. Visibility is separate from
-   * refinement: Create a Path also opens the pane, but on a fresh draft rather
-   * than the selected path's conversation. */
+  let selectedPracticeSetId: string | null = null;
+  let nodeHistory: string[] = [];
+  let screen: "library" | "roadmap" | "lesson" | "practice" = "library";
   let architectOpen = false;
-  /** Path whose Architect conversation was last opened automatically. Background
-   * refreshes for the same path never switch away from the conversation in view. */
+  let workspaceOpen = false;
   let autoLoadedPathId: string | null = null;
-  /** A path the Architect just created; selected if the pane shows its conversation. */
   let createdPathId: string | null = null;
   let loadToken = 0;
+  let worksheetToken = 0;
+  let worksheet: PracticeWorksheetView | null = null;
+  let worksheetLoading = false;
+  let worksheetError: string | null = null;
+  const solutionCache = new Map<string, PracticeProblemView>();
+  const solutionLoading = new Set<string>();
+  const expandedSolutions = new Set<string>();
   let disposed = false;
-  let startingSession = false;
-  /** Badge handles owned by the current roadmap render; cleared per render. */
-  let cardHandles: PluginWidgetHandle<unknown>[] = [];
+  let startingKind: ChildSessionKind | null = null;
   const chatStatuses = new Map<string, SessionStatus>();
   const handles: PluginWidgetHandle<unknown>[] = [];
+  let roadmapHandles: PluginWidgetHandle<unknown>[] = [];
+  let lessonHandles: PluginWidgetHandle<unknown>[] = [];
+  let practiceHandles: PluginWidgetHandle<unknown>[] = [];
 
   const pane = createArchitectPane(ctx, architectContainer, signal, {
-    // A workspace upload files into the selected path's workspace, linked to
-    // the node in view; without a selection the pane declines with a message.
     uploadTarget: () => (path === null ? null : { path, nodeId: selectedNodeId }),
+    onClose: () => {
+      if (disposed || signal.aborted) return;
+      architectOpen = false;
+      syncChrome();
+    },
   });
   const launcher = createSessionLauncher(ctx, { host: options.sessionHost });
-  const inspector = createNodeInspector(ctx, inspectorDetails, signal, {
+
+  const inspector = createNodeInspector(ctx, lessonInspectorHost, signal, {
     openSession(chatId) {
       if (!signal.aborted && !disposed) ctx.app.openSession(chatId);
     },
@@ -322,7 +328,13 @@ export function mountPathHub(
     },
     chatStatus: chatStatuses,
     selectNode(nodeId) {
-      selectNode(nodeId);
+      openLesson(nodeId);
+    },
+    followNode(nodeId) {
+      followInspectorNode(nodeId);
+    },
+    goBack() {
+      goBackNode();
     },
     updateNode(change) {
       return updateNode(change);
@@ -364,15 +376,12 @@ export function mountPathHub(
 
   const overview = createPathsOverview(ctx, overviewContainer, signal, {
     selectPath(pathId) {
-      if (pathId !== selectedPathId) void selectPath(pathId);
+      void selectPath(pathId);
     },
     tagsChanged() {
       void refreshAll();
     },
     pathsChanged() {
-      // A deleted path may be the selected one: the ordinary refetch falls
-      // back to the first remaining path (or none), exactly like every
-      // other paths-changed event.
       void refreshAll();
     },
   });
@@ -385,500 +394,776 @@ export function mountPathHub(
     hubError.hidden = message === null;
   }
 
-  /** Paint selection on the existing cards instead of rebuilding the view, so
-   * a keyboard-triggered selection keeps focus on its card. */
-  function applySelection(): void {
-    for (const card of root.querySelectorAll<HTMLElement>(".lp-node-card")) {
-      const isSelected = selectedNodeId !== null && card.dataset.nodeId === selectedNodeId;
-      card.classList.toggle("lp-node-card-selected", isSelected);
-      card.classList.toggle("lp-roadmap-card-selected", isSelected);
-      card.setAttribute("aria-pressed", isSelected ? "true" : "false");
-    }
+  function disposeHandleList(list: PluginWidgetHandle<unknown>[]): void {
+    for (const handle of list.reverse()) handle.dispose();
+    list.length = 0;
   }
 
-  function selectNode(nodeId: string | null): void {
+  function mountButton(
+    handleList: PluginWidgetHandle<unknown>[],
+    parent: HTMLElement,
+    label: string,
+    onClick: () => void,
+    extra: {
+      variant?: "default" | "link" | "outline" | "ghost" | "secondary" | "destructive";
+      size?: "xs" | "sm";
+      disabled?: boolean;
+      title?: string;
+    } = {},
+  ): void {
+    const host = element(document, "span", "lp-button-host");
+    parent.append(host);
+    handleList.push(
+      ctx.ui.mountButton(
+        host,
+        {
+          label,
+          variant: extra.variant ?? "outline",
+          size: extra.size ?? "sm",
+          ...(extra.disabled === undefined ? {} : { disabled: extra.disabled }),
+          ...(extra.title === undefined ? {} : { title: extra.title }),
+          onClick: () => {
+            if (!signal.aborted && !disposed) onClick();
+          },
+        },
+        { signal },
+      ),
+    );
+  }
+
+  function mountBadge(
+    handleList: PluginWidgetHandle<unknown>[],
+    parent: HTMLElement,
+    text: string,
+    color: string,
+  ): void {
+    const host = element(document, "span", "lp-badge-host");
+    parent.append(host);
+    handleList.push(ctx.ui.mountBadge(host, { text, color }, { signal }));
+  }
+
+  function syncChrome(): void {
     if (disposed || signal.aborted) return;
+    libraryScreen.hidden = screen !== "library";
+    roadmapScreen.hidden = screen !== "roadmap";
+    lessonScreen.hidden = screen !== "lesson";
+    practiceScreen.hidden = screen !== "practice";
+    architectDrawer.hidden = !architectOpen;
+    workspaceDrawer.hidden = !workspaceOpen;
+    root.dataset.screen = screen;
+    root.classList.toggle("lp-drawer-open", architectOpen || workspaceOpen);
+    workspacePane.render(path, path ? nodeById(path, selectedNodeId) : null, workspace);
+  }
+
+  function openArchitectCreate(): void {
+    if (disposed || signal.aborted) return;
+    architectOpen = true;
+    workspaceOpen = false;
+    pane.startNew();
+    syncChrome();
+  }
+
+  async function openArchitectRefine(): Promise<void> {
+    if (disposed || signal.aborted) return;
+    architectOpen = true;
+    workspaceOpen = false;
+    syncChrome();
+    if (path?.architectChatId) {
+      if (pane.conversationId() !== path.architectChatId) await pane.load(path.architectChatId);
+    } else if (!pane.conversationId()) {
+      pane.startNew();
+    }
+    if (!disposed && !signal.aborted) syncChrome();
+  }
+
+  function openWorkspace(): void {
+    if (disposed || signal.aborted || !path) return;
+    workspaceOpen = true;
+    architectOpen = false;
+    syncChrome();
+  }
+
+  function openRoadmap(): void {
+    if (disposed || signal.aborted || !path) return;
+    screen = "roadmap";
+    selectedPracticeSetId = null;
+    renderAll();
+  }
+
+  function openLibrary(): void {
+    if (disposed || signal.aborted) return;
+    screen = "library";
+    selectedPracticeSetId = null;
+    renderAll();
+  }
+
+  function openLesson(nodeId: string): void {
+    if (disposed || signal.aborted || !path || !nodeById(path, nodeId)) return;
     selectedNodeId = nodeId;
-    // Closing the detailed view is an explicit learner choice: background
-    // refreshes must not silently reselect a node and reopen the window.
-    nodeDeselected = nodeId === null;
-    // A closed window resets to the details tab: reopening never surprises.
-    if (nodeId === null) inspectorTab = "details";
-    applySelection();
-    renderInspector();
+    screen = "lesson";
+    selectedPracticeSetId = null;
+    renderAll();
   }
 
-  /** Dispose every card badge and the roadmap host. Called on each render and
-   * on mount teardown, so no badge handle or DOM outlives the data it showed. */
-  function disposeCards(): void {
-    for (const handle of cardHandles.reverse()) handle.dispose();
-    cardHandles = [];
-    roadmapHost.replaceChildren();
-  }
-
-  /** One card pattern for the lanes: real button, badges, anchor, selection. */
-  function nodeCard(node: PathNode): HTMLElement {
-    const card = document.createElement("button");
-    card.setAttribute("type", "button");
-    card.dataset.nodeId = node.id;
-    const selected = node.id === selectedNodeId;
-    const classes = ["lp-node-card", "lp-roadmap-card"];
-    if (selected) {
-      classes.push("lp-node-card-selected", "lp-roadmap-card-selected");
-    }
-    card.className = classes.join(" ");
-    card.setAttribute("aria-pressed", selected ? "true" : "false");
-    card.append(element(document, "span", "lp-node-card-title", node.title));
-    const badges = element(document, "span", "lp-badge-row lp-node-card-badges");
-    card.append(badges);
-    cardHandles.push(
-      ctx.ui.mountBadge(
-        badges,
-        { text: NODE_TYPE_LABELS[node.type], color: NODE_TYPE_COLORS[node.type] },
-        { signal },
-      ),
-    );
-    cardHandles.push(
-      ctx.ui.mountBadge(
-        badges,
-        { text: PROGRESSION_LABELS[node.progression], color: PROGRESSION_COLORS[node.progression] },
-        { signal },
-      ),
-    );
-    const unresolved = node.errors.filter((entry) => !entry.resolved).length;
-    if (unresolved > 0) {
-      cardHandles.push(
-        ctx.ui.mountBadge(
-          badges,
-          { text: `${unresolved} unresolved`, color: "var(--chart-6, #ef4444)" },
-          { signal },
-        ),
-      );
-    }
-    card.append(
-      element(document, "span", "lp-node-card-anchor", formatSourceAnchor(node.sourceAnchor)),
-    );
-    if (node.childSessions.length > 0) {
-      const teaching = node.childSessions.filter((chat) => chat.kind === "teaching").length;
-      const practice = node.childSessions.length - teaching;
-      const parts: string[] = [];
-      if (teaching > 0) parts.push(`${teaching} teaching`);
-      if (practice > 0) parts.push(`${practice} practice`);
-      card.append(element(document, "span", "lp-muted", parts.join(" · ")));
-    }
-    card.addEventListener("click", () => {
-      if (signal.aborted || disposed) return;
-      selectNode(node.id);
-    });
-    return card;
-  }
-
-  /** Module lanes with node cards: the one flat lens over the recorded
-   * structure. No arrows, no dates, no order pressure. */
-  function buildRoadmap(): void {
-    if (!path) return;
-    const board = element(document, "div", "lp-roadmap");
-    for (const module of path.modules) {
-      const lane = element(document, "section", "lp-lane");
-      lane.setAttribute("aria-label", module.title);
-      // Compact header: the module goal belongs in the detailed view, not here.
-      const laneHeader = element(document, "div", "lp-lane-header");
-      laneHeader.append(element(document, "h3", "lp-lane-title", module.title));
-      const consolidated = module.nodes.filter((node) => node.progression === "consolidated").length;
-      laneHeader.append(
-        element(document, "span", "lp-muted", `${consolidated}/${module.nodes.length} consolidated`),
-      );
-      lane.append(laneHeader);
-      const cards = element(document, "div", "lp-lane-cards");
-      for (const node of module.nodes) {
-        cards.append(nodeCard(node));
-      }
-      lane.append(cards);
-      board.append(lane);
-    }
-    roadmapHost.append(board);
-  }
-
-  function renderPathView(): void {
+  function followInspectorNode(nodeId: string): void {
     if (disposed || signal.aborted) return;
-    paneTitle.textContent = "Path roadmap";
-    pathPane.setAttribute("aria-label", "Path roadmap");
-    pathEmpty.hidden = path !== null;
-    roadmapHost.hidden = path === null;
-    disposeCards();
-    if (path === null) return;
-    buildRoadmap();
+    if (selectedNodeId && selectedNodeId !== nodeId) nodeHistory.push(selectedNodeId);
+    openLesson(nodeId);
   }
 
-  /** Breathing room between the window's top pin and whatever it pins under
-   * (our own header, the host's stuck view header, the viewport edge). */
-  const INSPECTOR_MARGIN = 12;
-
-  /** The host's own view chrome — the header carrying the plugin's name that
-   * stays visible while the view scrolls — is not ours to know by selector,
-   * and it need not be sticky at all: hosts may keep a static header standing
-   * above a scrolling region (LearnHarness's plugin view is one), so the
-   * scrolling itself never moves it. Walk up from our root and take the top
-   * edge of the nearest scrollable ancestor — the header's standing edge in
-   * such hosts, and the viewport top (0) wherever the page itself scrolls.
-   * Hosts without layout (the test DOMs) read as 0. */
-  function scrollViewportTop(): number {
-    const view = document.defaultView;
-    if (!view || typeof view.getComputedStyle !== "function") return 0;
-    let node: Element | null = root;
-    while (node) {
-      let overflowY: string;
-      try {
-        overflowY = view.getComputedStyle(node).overflowY;
-      } catch {
-        return 0;
-      }
-      if ((overflowY === "auto" || overflowY === "scroll") && node.scrollHeight > node.clientHeight) {
-        return node.getBoundingClientRect().top;
-      }
-      node = node.parentElement;
-    }
-    return 0;
-  }
-
-  /** The host's *stuck* chrome, for hosts that pin their header over the
-   * scrolling content instead of beside it: walk up from our root and take
-   * the bottom edge of any fixed or stuck element that spans our width along
-   * the viewport's very top row; nothing found reads as 0. */
-  function hostStuckChromeBottom(): number {
-    const view = document.defaultView;
-    if (!view || typeof view.getComputedStyle !== "function") return 0;
-    const rootRect = root.getBoundingClientRect();
-    let bottom = 0;
-    const consider = (candidate: Element): void => {
-      let position: string;
-      try {
-        position = view.getComputedStyle(candidate).position;
-      } catch {
+  function goBackNode(): void {
+    if (disposed || signal.aborted || !path) return;
+    while (nodeHistory.length > 0) {
+      const previous = nodeHistory.pop()!;
+      if (nodeById(path, previous)) {
+        selectedNodeId = previous;
+        screen = "lesson";
+        renderAll();
         return;
       }
-      if (position !== "fixed" && position !== "sticky") return;
-      const bounds = candidate.getBoundingClientRect();
-      // Only chrome that is actually stuck counts: it hugs the viewport's top
-      // row and spans our width. An unstuck sticky element (still in flow,
-      // mid-page) is skipped, as is chrome beside us — though a root we could
-      // not measure (zero-rect hosts) never excludes a candidate.
-      if (bounds.top > 1 || bounds.bottom <= 0 || bounds.width === 0) return;
-      if (rootRect.width !== 0 && (bounds.right <= rootRect.left || bounds.left >= rootRect.right)) return;
-      if (bounds.bottom > bottom) bottom = bounds.bottom;
-    };
-    let node: Element | null = root;
-    while (node) {
-      consider(node);
-      for (const sibling of node.parentElement?.children ?? []) {
-        if (sibling === node) break;
-        consider(sibling);
-      }
-      node = node.parentElement;
     }
-    return bottom;
   }
 
-  /** The viewport-top pin the window never tucks under on a scroll: below
-   * our own header while it is on screen, below the host's standing view
-   * chrome wherever the scroll has moved ours away, and never above the
-   * breathing margin. */
-  function pinnedTopUnderHeaders(): number {
-    return Math.max(
-      INSPECTOR_MARGIN,
-      header.getBoundingClientRect().bottom + INSPECTOR_MARGIN,
-      hostStuckChromeBottom() + INSPECTOR_MARGIN,
-      scrollViewportTop() + INSPECTOR_MARGIN,
-    );
+  function clearPracticeView(): void {
+    worksheetToken += 1;
+    worksheet = null;
+    worksheetLoading = false;
+    worksheetError = null;
+    solutionCache.clear();
+    solutionLoading.clear();
+    expandedSolutions.clear();
   }
 
-  /** Pin the floating window to the top of the learner's viewport, not the top
-   * of the page: while the header is on screen the window hangs under it, and
-   * once the view scrolls it stays below the host's standing view chrome (its
-   * header rides above the plugin's scrolling region) instead of jumping to the
-   * viewport top. Left and width come from the hub's measured rect so the
-   * window keeps floating over the hub's right half wherever the view is
-   * scrolled. Expand fills the whole window too — the bottom edge is pinned
-   * while the top edge keeps the same measured pin, so the scroller and the
-   * ledger in it grow to the full height and the window's own bar never tucks
-   * under any header. Zero rects (jsdom, unattached hosts) leave the CSS
-   * fallbacks in charge instead of collapsing the pane. */
-  function positionInspector(): void {
-    const view = document.defaultView;
-    if (!view) return;
-    // Expanded covers everything: the class pins the bottom edge, and the top
-    // edge keeps the same measured pin — a dragged offset stands down.
-    if (inspectorExpanded) {
-      inspectorContainer.style.top = `${pinnedTopUnderHeaders()}px`;
-      const hubRect = root.getBoundingClientRect();
-      if (hubRect.width === 0) return;
-      inspectorContainer.style.width = `${hubRect.width}px`;
-      inspectorContainer.style.left = `${hubRect.right - hubRect.width}px`;
+  function openPractice(setId: string): void {
+    if (disposed || signal.aborted || !path) return;
+    selectedPracticeSetId = setId;
+    screen = "practice";
+    clearPracticeView();
+    worksheetLoading = true;
+    renderAll();
+    void loadWorksheet(setId);
+  }
+
+  async function loadWorksheet(setId: string): Promise<void> {
+    if (!path) return;
+    const token = ++worksheetToken;
+    worksheetLoading = true;
+    worksheetError = null;
+    try {
+      const result = await ctx.call<{ worksheet: PracticeWorksheetView }>("practice.worksheet", {
+        pathId: path.id,
+        setId,
+      });
+      if (disposed || signal.aborted || token !== worksheetToken || selectedPracticeSetId !== setId) return;
+      worksheet = result.worksheet;
+      worksheetError = null;
+    } catch (problem) {
+      if (disposed || signal.aborted || token !== worksheetToken || selectedPracticeSetId !== setId) return;
+      worksheet = null;
+      worksheetError = describeError(problem);
+    } finally {
+      if (!disposed && !signal.aborted && token === worksheetToken && selectedPracticeSetId === setId) {
+        worksheetLoading = false;
+        renderAll();
+      }
+    }
+  }
+
+  function practiceSetInModule(set: PracticeSetSummaryView, module: LearningPath["modules"][number]): boolean {
+    if (set.unmapped) return false;
+    const target = set.target;
+    if (target.scope === "module") return target.moduleId === module.id;
+    return module.nodes.some((node) => node.id === target.nodeId);
+  }
+
+  function validPracticeSessionNode(set: PracticeSetSummaryView): PathNode | null {
+    if (!path || set.unmapped) return null;
+    return nodeById(path, practiceNodeId(set));
+  }
+
+  function practiceMeta(set: PracticeSetSummaryView): string {
+    const solved = set.counts.solved ?? 0;
+    const attempted = (set.counts.attempted ?? 0) + (set.counts.needs_review ?? 0);
+    const parts = [`${set.problemCount} problem${set.problemCount === 1 ? "" : "s"}`];
+    if (solved > 0) parts.push(`${solved} solved`);
+    if (attempted > 0) parts.push(`${attempted} active`);
+    if (set.sectionLabel) parts.push(set.sectionLabel);
+    return parts.join(" · ");
+  }
+
+  function courseHomeLabel(): string {
+    const folder = path?.folder ?? summaries.find((entry) => entry.id === selectedPathId)?.folder ?? null;
+    return folder === null ? "Unfiled" : folder.split("/")[0] ?? "Unfiled";
+  }
+
+  function focusNode(): { node: PathNode; moduleTitle: string } | null {
+    if (!path) return null;
+    let fallback: { node: PathNode; moduleTitle: string } | null = null;
+    for (const module of path.modules) {
+      for (const node of module.nodes) {
+        if (node.progression === "in_progress") return { node, moduleTitle: module.title };
+        if (!fallback && node.progression === "unstarted") fallback = { node, moduleTitle: module.title };
+      }
+    }
+    return fallback;
+  }
+
+  function renderLibrary(): void {
+    const count = summaries.length;
+    librarySubtitle.textContent = count === 0
+      ? "Create a course roadmap from a source, PDF, or goal."
+      : `${count} course${count === 1 ? "" : "s"} organized by folder.`;
+    overview.render(summaries, selectedPathId, scrapeJobs);
+  }
+
+  function renderRoadmap(): void {
+    disposeHandleList(roadmapHandles);
+    roadmapScreen.replaceChildren();
+    if (!path) {
+      roadmapScreen.append(element(document, "p", "lp-empty-state", "Choose a course from the library."));
       return;
     }
-    const pinnedTop = pinnedTopUnderHeaders();
-    inspectorContainer.style.top = `${pinnedTop + (inspectorOffset?.y ?? 0)}px`;
-    const hubRect = root.getBoundingClientRect();
-    if (hubRect.width === 0) return;
-    const width = Math.max(Math.min(inspectorWidth ?? hubRect.width / 2 - 10, hubRect.width), 0);
-    inspectorContainer.style.width = `${width}px`;
-    inspectorContainer.style.left = `${hubRect.right - width + (inspectorOffset?.x ?? 0)}px`;
-  }
 
-  function toggleInspectorExpanded(next: boolean): void {
-    inspectorExpanded = next;
-    inspectorContainer.classList.toggle("lp-inspector-expanded", next);
-    inspectorExpandButton.update(
-      next
-        ? { label: "Restore", title: "Return the window to its half-pane width", icon: RESTORE_ICON }
-        : { label: "Expand", title: "Stretch the window across the hub", icon: EXPAND_ICON },
-    );
-    positionInspector();
-  }
-
-  // The title bar rides at the top of the details, but it must not squat over
-  // the content: scrolling down fades it out of the way, and scrolling up (or
-  // reaching the top) brings the title and its controls back within reach.
-  inspectorScroll.addEventListener(
-    "scroll",
-    () => {
-      if (disposed || signal.aborted) return;
-      const top = inspectorScroll.scrollTop;
-      const hide = top > 24 && top > inspectorScrollTop;
-      inspectorScrollTop = top;
-      inspectorBar.classList.toggle("lp-inspector-bar-hidden", hide);
-    },
-    { passive: true },
-  );
-
-  // Drag the bar to move the window — vertically and horizontally — off its
-  // pinned spot: the dragged offset survives refreshes and rides along with
-  // the ordinary re-pinning, the window never leaves the viewport and never
-  // tucks under a header (its top stays at or below the header pin, and at
-  // least a bar's worth stays on screen), and a double-click on the bar puts
-  // it back where it pins by default. Presses on the bar's own controls (tabs,
-  // Expand, Close, the grip) never become a move.
-  inspectorBar.addEventListener("pointerdown", (event: PointerEvent) => {
-    if (signal.aborted || disposed || inspectorExpanded) return;
-    const pressed = event.target as HTMLElement | null;
-    if (pressed?.closest(".lp-tab, .lp-button-host, .lp-inspector-grip")) return;
-    if (event.pointerType === "mouse" && event.button !== 0) return;
-    event.preventDefault();
-    try {
-      inspectorBar.setPointerCapture(event.pointerId);
-    } catch {
-      // Hosts without pointer capture still get the listener-based drag.
-    }
-    const startX = event.clientX;
-    const startY = event.clientY;
-    const startOffset = inspectorOffset ?? { x: 0, y: 0 };
-    const onMove = (move: PointerEvent): void => {
-      if (move.pointerId !== event.pointerId) return;
-      const view = document.defaultView;
-      const height = view?.innerHeight ?? 0;
-      const pinnedTop = pinnedTopUnderHeaders();
-      // The header pin is the drag floor: the window may move anywhere below
-      // it, but never tuck under a header on the way up.
-      const minY = 0;
-      const maxY = height > 0 ? Math.max(height - 96 - pinnedTop, minY) : Number.MAX_SAFE_INTEGER;
-      inspectorOffset = {
-        x: startOffset.x + (move.clientX - startX),
-        y: Math.max(Math.min(startOffset.y + (move.clientY - startY), maxY), minY),
-      };
-      positionInspector();
-    };
-    const onEnd = (end: PointerEvent): void => {
-      if (end.pointerId !== event.pointerId) return;
-      inspectorBar.removeEventListener("pointermove", onMove);
-      inspectorBar.removeEventListener("pointerup", onEnd);
-      inspectorBar.removeEventListener("pointercancel", onEnd);
-    };
-    inspectorBar.addEventListener("pointermove", onMove);
-    inspectorBar.addEventListener("pointerup", onEnd);
-    inspectorBar.addEventListener("pointercancel", onEnd);
-  });
-  inspectorBar.addEventListener("dblclick", (event) => {
-    if (signal.aborted || disposed) return;
-    const pressed = event.target as HTMLElement | null;
-    if (pressed?.closest(".lp-tab, .lp-button-host, .lp-inspector-grip")) return;
-    inspectorOffset = null;
-    positionInspector();
-  });
-
-  // Drag the left grip to widen or narrow the window; the window stays
-  // anchored to the hub's right edge. Double-click resets to the default.
-  // Expanded mode covers the whole hub already, so there is nothing to drag.
-  inspectorGrip.addEventListener("pointerdown", (event) => {
-    if (signal.aborted || disposed || inspectorExpanded) return;
-    if (event.pointerType === "mouse" && event.button !== 0) return;
-    event.preventDefault();
-    inspectorGrip.setPointerCapture(event.pointerId);
-    const startX = event.clientX;
-    const startWidth = inspectorContainer.getBoundingClientRect().width;
-    const onMove = (move: PointerEvent): void => {
-      if (move.pointerId !== event.pointerId) return;
-      const hubRect = root.getBoundingClientRect();
-      inspectorWidth = Math.max(280, Math.min(startWidth + (startX - move.clientX), hubRect.width));
-      positionInspector();
-    };
-    const onEnd = (end: PointerEvent): void => {
-      if (end.pointerId !== event.pointerId) return;
-      inspectorGrip.removeEventListener("pointermove", onMove);
-      inspectorGrip.removeEventListener("pointerup", onEnd);
-      inspectorGrip.removeEventListener("pointercancel", onEnd);
-    };
-    inspectorGrip.addEventListener("pointermove", onMove);
-    inspectorGrip.addEventListener("pointerup", onEnd);
-    inspectorGrip.addEventListener("pointercancel", onEnd);
-  });
-  inspectorGrip.addEventListener("dblclick", () => {
-    if (signal.aborted || disposed) return;
-    inspectorWidth = null;
-    positionInspector();
-  });
-
-  function renderInspector(): void {
-    if (disposed || signal.aborted) return;
-    const node = path ? nodeById(path, selectedNodeId) : null;
-    inspectorContainer.hidden = node === null;
-    // A different node is fresh content: rewind to the top with the bar back
-    // in place. Background refreshes of the same node keep the learner's
-    // scroll position and the bar in whatever state the scrolling left it.
-    if (node?.id !== lastInspectorNodeId) {
-      lastInspectorNodeId = node?.id ?? null;
-      inspectorScrollTop = 0;
-      inspectorScroll.scrollTop = 0;
-      inspectorBar.classList.remove("lp-inspector-bar-hidden");
-    }
-    if (node !== null) positionInspector();
-    // One window, two tabs: the label carries the honest item count (no
-    // unread or new state anywhere), and exactly one content div shows.
-    const itemCount = workspace?.items.length ?? 0;
-    workspaceTab.textContent =
-      itemCount === 0 ? "Workspace ledger" : `Workspace ledger (${itemCount} item${itemCount === 1 ? "" : "s"})`;
-    const showWorkspace = inspectorTab === "workspace";
-    detailsTab.setAttribute("aria-pressed", showWorkspace ? "false" : "true");
-    workspaceTab.setAttribute("aria-pressed", showWorkspace ? "true" : "false");
-    inspectorDetails.hidden = showWorkspace;
-    workspaceBody.hidden = !showWorkspace;
-    inspector.render(path, node);
-    // The ledger renders with the window open regardless of the active tab:
-    // switching tabs is instant, with no refetch on the way in.
-    workspacePane.render(path, node, workspace);
-  }
-
-  /** Tab switch: the ledger keeps its place across refreshes and node
-   * switches; only a closed window or a new path resets to the details. */
-  function selectInspectorTab(next: "details" | "workspace"): void {
-    if (disposed || signal.aborted) return;
-    inspectorTab = next;
-    renderInspector();
-  }
-
-  function renderHeader(): void {
-    if (disposed || signal.aborted) return;
-    pathSelect.replaceChildren();
-    for (const summaryItem of summaries) {
-      const option = element(document, "option", undefined, summaryItem.title);
-      option.value = summaryItem.id;
-      if (summaryItem.id === selectedPathId) option.selected = true;
-      pathSelect.append(option);
-    }
-    pathSelect.disabled = summaries.length === 0;
-
-    goal.textContent = path?.goal ?? "Create a path, then follow its modules, nodes and child chats.";
-
-    if (path) {
-      const { total, consolidated, inProgress } = countNodes(path);
-      summary.textContent = `${consolidated} of ${total} nodes consolidated · ${inProgress} in progress`;
-      summary.dataset.total = String(total);
-      summary.dataset.consolidated = String(consolidated);
-      summary.dataset.inProgress = String(inProgress);
-    } else {
-      summary.textContent = "No path selected";
-      delete summary.dataset.total;
-      delete summary.dataset.consolidated;
-      delete summary.dataset.inProgress;
-    }
-
-    createButton.update({ disabled: false });
-    // The toggle reads "on" only while the pane shows the selected path's own
-    // conversation — never while it is open on a fresh new-path draft.
-    const refineOn = architectOpen && path?.architectChatId === pane.conversationId();
-    refineButton.update({
-      label: refineOn ? "Refine Path · on" : "Refine Path",
-      variant: refineOn ? "secondary" : "outline",
+    const header = element(document, "header", "lp-course-header");
+    const breadcrumb = element(document, "button", "lp-breadcrumb lp-breadcrumb-button", `${courseHomeLabel()} · ${path.title}`);
+    breadcrumb.type = "button";
+    breadcrumb.addEventListener("click", () => {
+      if (!signal.aborted && !disposed) openLibrary();
     });
-    exportButton.update({ disabled: path === null });
-    // Keep the Architect visible while there is no path yet: that is how one is made.
-    architectContainer.hidden = !architectOpen && summaries.length > 0;
-    // With the Architect pane closed, the path roadmap owns the whole
-    // section instead of an empty second grid column.
-    body.classList.toggle("lp-hub-body-single", architectContainer.hidden);
+    const titleRow = element(document, "div", "lp-course-title-row");
+    const titleBlock = element(document, "div");
+    titleBlock.append(element(document, "h1", "lp-course-page-title", `${path.title} roadmap`));
+    const counts = countNodes(path);
+    titleBlock.append(element(
+      document,
+      "p",
+      "lp-course-page-subtitle",
+      `${counts.total} roadmap nodes · ${counts.consolidated} consolidated · ${counts.inProgress} in progress`,
+    ));
+    if (path.goal.trim()) titleBlock.append(element(document, "p", "lp-course-goal", path.goal));
+    const actions = element(document, "div", "lp-course-actions");
+    mountButton(roadmapHandles, actions, "Library", () => openLibrary(), { variant: "outline" });
+    mountButton(roadmapHandles, actions, "Workspace", () => openWorkspace(), { variant: "outline", disabled: path === null });
+    mountButton(roadmapHandles, actions, "Refine", () => void openArchitectRefine(), { variant: "outline" });
+    mountButton(roadmapHandles, actions, "Export", () => {
+      const host = actions;
+      const menu = ctx.ui.openMenu(host, {
+        label: "Export learning path",
+        preferredSide: "down",
+        items: [
+          { key: "export-json", label: "Export as JSON", onSelect: () => void exportCurrentPath("json") },
+          { key: "export-markdown", label: "Export as Markdown", onSelect: () => void exportCurrentPath("markdown") },
+        ],
+      }, { signal });
+      roadmapHandles.push(menu);
+    }, { variant: "outline" });
+    titleRow.append(titleBlock, actions);
+    header.append(breadcrumb, titleRow);
+    roadmapScreen.append(header);
+
+    const layout = element(document, "div", "lp-course-layout");
+    const outline = element(document, "aside", "lp-course-outline");
+    outline.setAttribute("aria-label", "Course outline");
+    const outlineHead = element(document, "div", "lp-course-outline-head");
+    outlineHead.append(
+      element(document, "h2", undefined, path.title),
+      element(document, "small", undefined, `${courseHomeLabel()} · ${path.modules.length} unit${path.modules.length === 1 ? "" : "s"}`),
+    );
+    outline.append(outlineHead);
+    const main = element(document, "main", "lp-course-main");
+
+    const focus = focusNode();
+    if (focus) {
+      const continueCard = element(document, "button", "lp-continue-card");
+      continueCard.type = "button";
+      const copy = element(document, "span", "lp-continue-copy");
+      copy.append(
+        element(document, "span", "lp-eyebrow", focus.node.progression === "in_progress" ? "Continue" : "Suggested start"),
+        element(document, "strong", undefined, focus.node.title),
+        element(document, "small", undefined, `${focus.moduleTitle} · ${NODE_TYPE_LABELS[focus.node.type]}`),
+      );
+      continueCard.append(copy, element(document, "span", "lp-primary-action-label", "Open lesson"));
+      continueCard.addEventListener("click", () => {
+        if (!signal.aborted && !disposed) openLesson(focus.node.id);
+      });
+      main.append(continueCard);
+    }
+
+    for (const module of path.modules) {
+      const moduleId = `lp-module-${module.id}`;
+      const outlineModule = element(document, "div", "lp-outline-module");
+      const moduleButton = element(document, "button", "lp-outline-unit");
+      moduleButton.type = "button";
+      moduleButton.append(
+        element(document, "small", undefined, `Unit ${path.modules.indexOf(module) + 1}`),
+        element(document, "span", undefined, module.title),
+      );
+      moduleButton.addEventListener("click", () => {
+        if (signal.aborted || disposed) return;
+        [...roadmapScreen.querySelectorAll<HTMLElement>("[id]")].find((candidate) => candidate.id === moduleId)?.scrollIntoView({ block: "start", behavior: "smooth" });
+      });
+      outlineModule.append(moduleButton);
+      for (const node of module.nodes) {
+        const nodeButton = element(document, "button", "lp-outline-node");
+        nodeButton.type = "button";
+        nodeButton.append(
+          element(document, "span", undefined, node.title),
+          element(document, "small", undefined, PROGRESSION_LABELS[node.progression]),
+        );
+        nodeButton.addEventListener("click", () => {
+          if (!signal.aborted && !disposed) openLesson(node.id);
+        });
+        outlineModule.append(nodeButton);
+      }
+      outline.append(outlineModule);
+
+      const unit = element(document, "section", "lp-unit-card");
+      unit.id = moduleId;
+      const unitHead = element(document, "div", "lp-unit-head");
+      const unitTitleBlock = element(document, "div");
+      unitTitleBlock.append(element(document, "h2", undefined, `Unit ${path.modules.indexOf(module) + 1}: ${module.title}`));
+      if (module.goal?.trim()) unitTitleBlock.append(element(document, "p", "lp-muted", module.goal));
+      const consolidated = module.nodes.filter((node) => node.progression === "consolidated").length;
+      unitHead.append(unitTitleBlock, element(document, "span", "lp-muted", `${consolidated}/${module.nodes.length} consolidated`));
+      unit.append(unitHead);
+
+      const columns = element(document, "div", "lp-learn-practice-grid");
+      const learnColumn = element(document, "div", "lp-learn-column");
+      learnColumn.append(element(document, "h3", undefined, "Learn"));
+      for (const node of module.nodes) {
+        const selected = node.id === selectedNodeId;
+        const row = element(document, "button", `lp-learn-row lp-roadmap-card${selected ? " lp-roadmap-card-selected lp-node-card-selected" : ""}`);
+        row.type = "button";
+        row.dataset.nodeId = node.id;
+        row.dataset.nodeType = node.type;
+        row.dataset.progression = node.progression;
+        row.setAttribute("aria-pressed", selected ? "true" : "false");
+        const copy = element(document, "span", "lp-row-copy");
+        copy.append(
+          element(document, "strong", undefined, node.title),
+          element(document, "small", undefined, formatSourceAnchor(node.sourceAnchor)),
+        );
+        row.append(copy);
+        const badges = element(document, "span", "lp-badge-row lp-row-badges");
+        mountBadge(roadmapHandles, badges, NODE_TYPE_LABELS[node.type], NODE_TYPE_COLORS[node.type]);
+        mountBadge(roadmapHandles, badges, PROGRESSION_LABELS[node.progression], PROGRESSION_COLORS[node.progression]);
+        row.append(badges);
+        row.addEventListener("click", () => {
+          if (!signal.aborted && !disposed) openLesson(node.id);
+        });
+        learnColumn.append(row);
+      }
+
+      const practiceColumn = element(document, "div", "lp-practice-column");
+      practiceColumn.append(element(document, "h3", undefined, "Practice"));
+      const moduleSets = practiceSets.filter((set) => practiceSetInModule(set, module));
+      if (moduleSets.length === 0) {
+        practiceColumn.append(element(document, "p", "lp-empty-practice", "No structured practice corpus is attached to this unit yet."));
+      }
+      for (const set of moduleSets) {
+        const row = element(document, "button", "lp-practice-row");
+        row.type = "button";
+        const copy = element(document, "span", "lp-row-copy");
+        const targetNode = set.target.scope === "node" ? nodeById(path, set.target.nodeId) : nodeById(path, set.target.checkpointNodeId);
+        copy.append(
+          element(document, "strong", undefined, set.title),
+          element(document, "small", undefined, `${practiceMeta(set)}${targetNode ? ` · ${targetNode.title}` : ""}`),
+        );
+        row.append(copy, element(document, "span", "lp-practice-action", "Practice"));
+        row.addEventListener("click", () => {
+          if (!signal.aborted && !disposed) openPractice(set.id);
+        });
+        practiceColumn.append(row);
+      }
+      columns.append(learnColumn, practiceColumn);
+      unit.append(columns);
+      unit.append(element(document, "div", "lp-source-foot", `Source spine: ${path.sourceSpine.mode === "canonical" ? path.sourceSpine.references.map((reference) => reference.title).join("; ") : path.sourceSpine.sources.map((source) => source.name).join("; ")}`));
+      main.append(unit);
+    }
+
+    const unmapped = practiceSets.filter((set) => set.unmapped);
+    if (unmapped.length > 0) {
+      const section = element(document, "section", "lp-unit-card lp-unmapped-card");
+      section.append(element(document, "h2", undefined, "Unmapped practice"));
+      section.append(element(document, "p", "lp-muted", "These extracted sets no longer match the roadmap structure. Their progress is preserved until the Architect remaps them."));
+      for (const set of unmapped) {
+        const row = element(document, "button", "lp-practice-row");
+        row.type = "button";
+        const copy = element(document, "span", "lp-row-copy");
+        copy.append(
+          element(document, "strong", undefined, set.title),
+          element(document, "small", undefined, practiceMeta(set)),
+        );
+        row.append(copy, element(document, "span", "lp-practice-action", "Open"));
+        row.addEventListener("click", () => {
+          if (!signal.aborted && !disposed) openPractice(set.id);
+        });
+        section.append(row);
+      }
+      main.append(section);
+    }
+
+    layout.append(outline, main);
+    roadmapScreen.append(layout);
+  }
+
+  function renderLesson(): void {
+    disposeHandleList(lessonHandles);
+    lessonBreadcrumbHost.replaceChildren();
+    lessonRailHost.replaceChildren();
+    lessonHeroHost.replaceChildren();
+    const node = path ? nodeById(path, selectedNodeId) : null;
+    if (!path || !node) {
+      inspector.render(null, null);
+      return;
+    }
+
+    const module = moduleForNode(path, node.id);
+    const breadcrumb = element(document, "button", "lp-breadcrumb lp-breadcrumb-button", `${courseHomeLabel()} · ${path.title}${module ? ` · ${module.title}` : ""}`);
+    breadcrumb.type = "button";
+    breadcrumb.addEventListener("click", () => {
+      if (!signal.aborted && !disposed) openRoadmap();
+    });
+    lessonBreadcrumbHost.append(breadcrumb);
+
+    const railTitle = element(document, "div", "lp-course-outline-head");
+    railTitle.append(
+      element(document, "h2", undefined, path.title),
+      element(document, "small", undefined, "Course outline"),
+    );
+    lessonRailHost.append(railTitle);
+    for (const moduleItem of path.modules) {
+      const group = element(document, "div", "lp-outline-module");
+      group.append(element(document, "div", "lp-outline-static-unit", moduleItem.title));
+      for (const candidate of moduleItem.nodes) {
+        const item = element(document, "button", "lp-outline-node");
+        item.type = "button";
+        item.classList.toggle("lp-outline-node-active", candidate.id === node.id);
+        item.append(
+          element(document, "span", undefined, candidate.title),
+          element(document, "small", undefined, candidate.id === node.id ? "Current" : PROGRESSION_LABELS[candidate.progression]),
+        );
+        item.addEventListener("click", () => {
+          if (!signal.aborted && !disposed) openLesson(candidate.id);
+        });
+        group.append(item);
+      }
+      lessonRailHost.append(group);
+    }
+
+    const hero = element(document, "section", "lp-lesson-hero");
+    const heroTop = element(document, "div", "lp-lesson-hero-top");
+    const heroCopy = element(document, "div");
+    heroCopy.append(element(document, "h1", "lp-course-page-title", node.title));
+    heroCopy.append(element(document, "p", "lp-course-page-subtitle", `${NODE_TYPE_LABELS[node.type]} node · anchored to ${formatSourceAnchor(node.sourceAnchor)}`));
+    if (node.goal.trim()) heroCopy.append(element(document, "p", "lp-course-goal", node.goal));
+    const heroActions = element(document, "div", "lp-course-actions");
+    const teaching = node.childSessions.find((chat) => chat.kind === "teaching");
+    const practice = node.childSessions.find((chat) => chat.kind === "practice");
+    mountButton(lessonHandles, heroActions, teaching ? "Resume teaching" : startingKind === "teaching" ? "Starting…" : "Start teaching", () => {
+      if (teaching) {
+        ctx.app.openSession(teaching.chatId);
+        return;
+      }
+      void startChildSession("teaching");
+    }, { variant: "default", disabled: startingKind !== null });
+    mountButton(lessonHandles, heroActions, practice ? "Resume practice" : startingKind === "practice" ? "Starting…" : "Start practice", () => {
+      if (practice) {
+        ctx.app.openSession(practice.chatId);
+        return;
+      }
+      void startChildSession("practice");
+    }, { variant: "outline", disabled: startingKind !== null });
+    mountButton(lessonHandles, heroActions, "Workspace", () => openWorkspace(), { variant: "outline" });
+    heroTop.append(heroCopy, heroActions);
+    hero.append(heroTop);
+
+    const nodeSets = practiceSets.filter((set) => !set.unmapped && practiceNodeId(set) === node.id);
+    if (nodeSets.length > 0) {
+      const setsRow = element(document, "div", "lp-lesson-practice-strip");
+      setsRow.append(element(document, "span", "lp-eyebrow", "Structured practice"));
+      for (const set of nodeSets) {
+        const chip = element(document, "button", "lp-practice-chip");
+        chip.type = "button";
+        chip.textContent = `${set.title} · ${set.problemCount} problems`;
+        chip.addEventListener("click", () => {
+          if (!signal.aborted && !disposed) openPractice(set.id);
+        });
+        setsRow.append(chip);
+      }
+      hero.append(setsRow);
+    }
+    lessonHeroHost.append(hero);
+
+    let previousNode: { id: string; title: string } | null = null;
+    for (let index = nodeHistory.length - 1; index >= 0; index -= 1) {
+      const candidate = nodeById(path, nodeHistory[index]!);
+      if (candidate) {
+        previousNode = { id: candidate.id, title: candidate.title };
+        break;
+      }
+    }
+    inspector.render(path, node, { previousNode, startingKind });
+  }
+
+  async function updatePracticeState(problem: PracticeProblemView, state: PracticeState): Promise<void> {
+    if (!path || !worksheet) return;
+    try {
+      await ctx.call("practice.updateProblem", {
+        pathId: path.id,
+        setId: worksheet.set.id,
+        problemId: problem.id,
+        state,
+      });
+      if (disposed || signal.aborted) return;
+      showError(null);
+      await loadWorksheet(worksheet.set.id);
+      await refreshPractice(loadToken, path.id);
+    } catch (problem) {
+      if (!disposed && !signal.aborted) showError(`Could not update the problem state: ${describeError(problem)}`);
+    }
+  }
+
+  async function loadSolution(problemId: string): Promise<void> {
+    if (!path || !worksheet || solutionLoading.has(problemId)) return;
+    solutionLoading.add(problemId);
+    renderAll();
+    try {
+      const result = await ctx.call<{ problem: PracticeProblemView }>("practice.readProblem", {
+        pathId: path.id,
+        setId: worksheet.set.id,
+        problemId,
+        includeSolution: true,
+      });
+      if (disposed || signal.aborted) return;
+      solutionCache.set(problemId, result.problem);
+    } catch (problem) {
+      if (!disposed && !signal.aborted) showError(`Could not read the solution: ${describeError(problem)}`);
+    } finally {
+      solutionLoading.delete(problemId);
+      if (!disposed && !signal.aborted) renderAll();
+    }
+  }
+
+  function renderPractice(): void {
+    disposeHandleList(practiceHandles);
+    practiceScreen.replaceChildren();
+    if (!path) {
+      practiceScreen.append(element(document, "p", "lp-empty-state", "Choose a course before opening practice."));
+      return;
+    }
+    const setSummary = worksheet?.set ?? practiceSets.find((set) => set.id === selectedPracticeSetId) ?? null;
+    const header = element(document, "header", "lp-course-header lp-practice-header");
+    const breadcrumb = element(document, "button", "lp-breadcrumb lp-breadcrumb-button", `${courseHomeLabel()} · ${path.title} · Practice`);
+    breadcrumb.type = "button";
+    breadcrumb.addEventListener("click", () => {
+      if (!signal.aborted && !disposed) openRoadmap();
+    });
+    const titleRow = element(document, "div", "lp-course-title-row");
+    const titleBlock = element(document, "div");
+    titleBlock.append(element(document, "h1", "lp-course-page-title", setSummary?.title ?? "Practice worksheet"));
+    titleBlock.append(element(document, "p", "lp-course-page-subtitle", setSummary ? practiceMeta(setSummary) : "Loading extracted course problems…"));
+    const actions = element(document, "div", "lp-course-actions");
+    mountButton(practiceHandles, actions, "Back to roadmap", () => openRoadmap(), { variant: "outline" });
+    if (setSummary) {
+      const sessionNode = validPracticeSessionNode(setSummary);
+      mountButton(practiceHandles, actions, startingKind === "practice" ? "Starting tutor…" : "Practice this set with tutor", () => {
+        if (!sessionNode) return;
+        void startChildSession("practice", sessionNode.id, { setId: setSummary.id });
+      }, { variant: "default", disabled: startingKind !== null || sessionNode === null });
+    }
+    titleRow.append(titleBlock, actions);
+    header.append(breadcrumb, titleRow);
+    practiceScreen.append(header);
+
+    if (worksheetLoading) {
+      practiceScreen.append(element(document, "p", "lp-empty-state", "Loading practice problems…"));
+      return;
+    }
+    if (worksheetError !== null) {
+      const box = element(document, "div", "lp-empty-state");
+      box.append(element(document, "p", undefined, `Could not load this practice set: ${worksheetError}`));
+      mountButton(practiceHandles, box, "Retry", () => {
+        if (selectedPracticeSetId) void loadWorksheet(selectedPracticeSetId);
+      }, { variant: "outline" });
+      practiceScreen.append(box);
+      return;
+    }
+    if (!worksheet) {
+      practiceScreen.append(element(document, "p", "lp-empty-state", "Choose a practice set from the course roadmap."));
+      return;
+    }
+
+    const progress = element(document, "div", "lp-practice-progress");
+    for (const state of ["unattempted", "attempted", "solved", "needs_review"] as const) {
+      const count = worksheet.set.counts[state] ?? 0;
+      const tile = element(document, "div", "lp-practice-progress-tile");
+      tile.append(
+        element(document, "span", "lp-eyebrow", practiceStateLabel(state)),
+        element(document, "strong", undefined, String(count)),
+      );
+      progress.append(tile);
+    }
+    practiceScreen.append(progress);
+
+    const list = element(document, "div", "lp-worksheet");
+    for (const [index, problem] of worksheet.problems.entries()) {
+      const card = element(document, "article", "lp-problem-card");
+      const head = element(document, "div", "lp-problem-head");
+      const title = element(document, "div", "lp-problem-title");
+      title.append(
+        element(document, "span", "lp-problem-number", String(index + 1)),
+        element(document, "h2", undefined, problem.label),
+      );
+      const badges = element(document, "span", "lp-badge-row");
+      mountBadge(practiceHandles, badges, practiceStateLabel(problem.state), practiceStateColor(problem.state));
+      title.append(badges);
+      const controls = element(document, "div", "lp-problem-controls");
+      const stateLabel = element(document, "label", "lp-problem-state-label");
+      stateLabel.append(element(document, "span", "lp-field-label", "State"));
+      const select = element(document, "select", "lp-select lp-problem-state");
+      select.setAttribute("aria-label", `State for ${problem.label}`);
+      for (const state of ["unattempted", "attempted", "solved", "needs_review"] as const) {
+        const option = element(document, "option", undefined, practiceStateLabel(state));
+        option.value = state;
+        if (state === problem.state) option.selected = true;
+        select.append(option);
+      }
+      select.addEventListener("change", () => {
+        if (signal.aborted || disposed) return;
+        void updatePracticeState(problem, select.value as PracticeState);
+      });
+      stateLabel.append(select);
+      controls.append(stateLabel);
+      head.append(title, controls);
+      card.append(head);
+
+      if (problem.stateNote) card.append(element(document, "p", "lp-problem-note", problem.stateNote));
+      const promptHost = element(document, "div", "lp-problem-markdown");
+      card.append(promptHost);
+      practiceHandles.push(ctx.ui.mountMarkdown(promptHost, { text: problem.promptMarkdown }, { signal }));
+
+      for (const asset of problem.assets) {
+        const row = element(document, "div", "lp-practice-asset");
+        row.append(element(
+          document,
+          "span",
+          undefined,
+          `${asset.name} · ${asset.reason === "large" ? "too large to inline" : "unsupported asset"}${asset.byteSize > 0 ? ` · ${bytesLabel(asset.byteSize)}` : ""}`,
+        ));
+        mountButton(practiceHandles, row, "Open file", () => {
+          if (!path || !worksheet) return;
+          void ctx.call("practice.openAsset", {
+            pathId: path.id,
+            setId: worksheet.set.id,
+            problemId: problem.id,
+            assetPath: asset.path,
+          }).catch((problem) => {
+            if (!disposed && !signal.aborted) showError(`Could not open the asset: ${describeError(problem)}`);
+          });
+        }, { variant: "outline", size: "xs" });
+        card.append(row);
+      }
+
+      const actions = element(document, "div", "lp-problem-actions");
+      if (problem.hasSolution) {
+        const expanded = expandedSolutions.has(problem.id);
+        mountButton(practiceHandles, actions, expanded ? "Hide solution" : solutionLoading.has(problem.id) ? "Loading solution…" : "Show solution", () => {
+          if (expandedSolutions.has(problem.id)) {
+            expandedSolutions.delete(problem.id);
+            renderAll();
+            return;
+          }
+          expandedSolutions.add(problem.id);
+          if (!solutionCache.has(problem.id)) void loadSolution(problem.id);
+          else renderAll();
+        }, { variant: "outline", size: "sm", disabled: solutionLoading.has(problem.id) });
+      }
+      const sessionNode = validPracticeSessionNode(worksheet.set);
+      mountButton(practiceHandles, actions, "Get help on this problem", () => {
+        if (!sessionNode) return;
+        void startChildSession("practice", sessionNode.id, { setId: worksheet!.set.id, problemId: problem.id });
+      }, { variant: "ghost", size: "sm", disabled: startingKind !== null || sessionNode === null });
+      card.append(actions);
+
+      if (expandedSolutions.has(problem.id)) {
+        const solution = solutionCache.get(problem.id);
+        const solutionBox = element(document, "div", "lp-solution-box");
+        solutionBox.append(element(document, "h3", undefined, "Solution"));
+        if (solutionLoading.has(problem.id)) {
+          solutionBox.append(element(document, "p", "lp-muted", "Loading solution…"));
+        } else if (solution?.solutionMarkdown) {
+          const solutionHost = element(document, "div", "lp-problem-markdown");
+          solutionBox.append(solutionHost);
+          practiceHandles.push(ctx.ui.mountMarkdown(solutionHost, { text: solution.solutionMarkdown }, { signal }));
+        } else {
+          solutionBox.append(element(document, "p", "lp-muted", "No solution text is available for this problem."));
+        }
+        card.append(solutionBox);
+      }
+      list.append(card);
+    }
+    practiceScreen.append(list);
   }
 
   function renderAll(): void {
     if (disposed || signal.aborted) return;
-    renderHeader();
-    // The overview is the dashboard over existing paths; an empty hub keeps a
-    // single empty state (the path pane's) instead of two identical messages.
-    overviewContainer.hidden = summaries.length === 0;
-    overview.render(summaries, selectedPathId);
-    renderPathView();
-    renderInspector();
+    renderLibrary();
+    renderRoadmap();
+    renderLesson();
+    renderPractice();
+    syncChrome();
   }
 
-  function ensureSelection(): void {
-    if (!path) {
-      selectedNodeId = null;
-      return;
-    }
-    if (nodeById(path, selectedNodeId)) return;
-    selectedNodeId = nodeDeselected ? null : path.modules[0]?.nodes[0]?.id ?? null;
-  }
-
-  /** The workspace is a refetch-on-change surface like the path itself: the
-   * notification is a hint, the manifest read here is authoritative. The
-   * read is `workspace.resync`, so external edits to the files (the truth)
-   * land in the ledger the moment the hub looks. */
   async function refreshWorkspace(token: number, pathId: string): Promise<void> {
-    if (disposed || signal.aborted) return;
     try {
-      const result = await ctx.call<{ workspace: WorkspaceManifest | null }>("workspace.resync", {
-        pathId,
-      });
+      const result = await ctx.call<{ workspace: WorkspaceManifest | null }>("workspace.resync", { pathId });
       if (!live(token)) return;
       workspace = result.workspace;
     } catch {
-      // A missing workspace read must not take the hub down.
       if (live(token)) workspace = null;
     }
   }
 
   async function refreshChatStatuses(token: number, pathId: string): Promise<void> {
-    if (disposed || signal.aborted) return;
     try {
-      const result = await ctx.call<{ sessions: readonly SessionStatus[] }>(
-        "sessions.status",
-        { pathId },
-      );
+      const result = await ctx.call<{ sessions: readonly SessionStatus[] }>("sessions.status", { pathId });
       if (!live(token)) return;
       chatStatuses.clear();
       for (const session of result.sessions ?? []) chatStatuses.set(session.chatId, session);
     } catch {
-      // Missing status is not fatal: links still render, and tools re-check existence.
       if (live(token)) chatStatuses.clear();
+    }
+  }
+
+  async function refreshPractice(token: number, pathId: string): Promise<void> {
+    try {
+      const result = await ctx.call<{ sets: readonly PracticeSetSummaryView[] }>("practice.list", { pathId });
+      if (!live(token)) return;
+      practiceSets = [...(result.sets ?? [])];
+    } catch {
+      if (live(token)) practiceSets = [];
+    }
+  }
+
+  async function refreshScrapes(token: number): Promise<void> {
+    try {
+      const result = await ctx.call<{ scrapes: readonly CourseScrapeJobView[] }>("scrapes.list", {});
+      if (!live(token)) return;
+      scrapeJobs = [...(result.scrapes ?? [])];
+    } catch {
+      if (live(token)) scrapeJobs = [];
     }
   }
 
   async function refreshAll(): Promise<void> {
     if (disposed || signal.aborted) return;
     const token = ++loadToken;
-    // A top-bar navigation may have arrived before this mount finished loading.
     const target = consumePathHubTarget();
     if (target) {
       selectedPathId = target.pathId;
       selectedNodeId = target.nodeId;
+      screen = "lesson";
     }
     try {
       const listed = await ctx.call<PathsListResult>("paths.list");
@@ -890,12 +1175,13 @@ export function mountPathHub(
         if (created?.architectChatId && created.architectChatId === pane.conversationId()) {
           selectedPathId = created.id;
           selectedNodeId = null;
-          nodeDeselected = false;
+          screen = "roadmap";
         }
       }
-      if (!selectedPathId || !summaries.some((entry) => entry.id === selectedPathId)) {
-        selectedPathId = summaries[0]?.id ?? null;
-        if (target) selectedNodeId = null;
+      if (selectedPathId && !summaries.some((entry) => entry.id === selectedPathId)) {
+        selectedPathId = null;
+        selectedNodeId = null;
+        screen = "library";
       }
       let loaded: LearningPath | null = null;
       if (selectedPathId) {
@@ -904,54 +1190,53 @@ export function mountPathHub(
         loaded = result.path;
       }
       path = loaded;
+      const scrapesPending = refreshScrapes(token);
       if (path) {
-        await refreshChatStatuses(token, path.id);
-        await refreshWorkspace(token, path.id);
+        await Promise.all([
+          refreshChatStatuses(token, path.id),
+          refreshWorkspace(token, path.id),
+          refreshPractice(token, path.id),
+          scrapesPending,
+        ]);
         if (!live(token)) return;
       } else {
+        await scrapesPending;
+        if (!live(token)) return;
         chatStatuses.clear();
         workspace = null;
+        practiceSets = [];
       }
-      ensureSelection();
+      if (path && selectedNodeId && !nodeById(path, selectedNodeId)) {
+        selectedNodeId = null;
+        if (screen === "lesson") screen = "roadmap";
+      }
       showError(null);
       renderAll();
 
-      // Background refreshes sync the pane to the selected path's
-      // conversation, but never steal a conversation no path claims: a
-      // new-path run in progress keeps the screen until it saves (or the
-      // learner explicitly switches).
       const paneChat = pane.conversationId();
-      const paneClaimed =
-        paneChat === null || summaries.some((entry) => entry.architectChatId === paneChat);
+      const paneClaimed = paneChat === null || summaries.some((entry) => entry.architectChatId === paneChat);
       if (path?.architectChatId && paneClaimed && !pane.isNewDraft() && path.id !== autoLoadedPathId) {
         autoLoadedPathId = path.id;
-        if (paneChat !== path.architectChatId) {
-          await pane.load(path.architectChatId);
-        }
-        // The conversation id drives the toggle label; repaint once it is in.
-        renderHeader();
+        if (paneChat !== path.architectChatId) await pane.load(path.architectChatId);
       }
     } catch (problem) {
       if (!live(token)) return;
-      showError(`Could not load learning paths: ${problem instanceof Error ? problem.message : String(problem)}`);
+      showError(`Could not load learning paths: ${describeError(problem)}`);
     }
   }
 
   async function selectPath(pathId: string): Promise<void> {
-    if (disposed || signal.aborted || pathId === selectedPathId) return;
+    if (disposed || signal.aborted) return;
     selectedPathId = pathId;
     selectedNodeId = null;
-    nodeDeselected = false;
-    // A new path is a new window: it opens on the details tab, and the new
-    // path's ledger is one tab click away.
-    inspectorTab = "details";
+    selectedPracticeSetId = null;
+    nodeHistory = [];
+    screen = "roadmap";
+    clearPracticeView();
     await refreshAll();
-    // An explicit path selection takes precedence over an unsent new-path draft.
     if (path?.id === pathId && path.architectChatId && pane.isNewDraft()) {
       autoLoadedPathId = path.id;
       await pane.load(path.architectChatId);
-      // The conversation id drives the toggle label; repaint once it is in.
-      renderHeader();
     }
   }
 
@@ -965,12 +1250,10 @@ export function mountPathHub(
       });
       if (disposed || signal.aborted) return;
       path = result.path;
-      ensureSelection();
       showError(null);
       renderAll();
     } catch (problem) {
-      if (disposed || signal.aborted) return;
-      showError(`Could not save the node change: ${problem instanceof Error ? problem.message : String(problem)}`);
+      if (!disposed && !signal.aborted) showError(`Could not save the node change: ${describeError(problem)}`);
     }
   }
 
@@ -985,25 +1268,17 @@ export function mountPathHub(
       });
       if (disposed || signal.aborted) return;
       path = result.path;
-      ensureSelection();
       showError(null);
       renderAll();
     } catch (problem) {
-      if (disposed || signal.aborted) return;
-      showError(
-        `Could not update the error ledger: ${problem instanceof Error ? problem.message : String(problem)}`,
-      );
+      if (!disposed && !signal.aborted) showError(`Could not update the error ledger: ${describeError(problem)}`);
     }
   }
 
   async function decidePivot(pivotId: string, decision: PivotDecision): Promise<void> {
     if (disposed || signal.aborted || !path || !selectedNodeId) return;
     try {
-      const result = await ctx.call<{
-        path: LearningPath;
-        insertedNode: PathNode | null;
-        changed: boolean;
-      }>("pivots.resolve", {
+      const result = await ctx.call<{ path: LearningPath; insertedNode: PathNode | null }>("pivots.resolve", {
         pathId: path.id,
         nodeId: selectedNodeId,
         pivotId,
@@ -1012,50 +1287,50 @@ export function mountPathHub(
       if (disposed || signal.aborted) return;
       path = result.path;
       if (decision === "accept" && result.insertedNode) {
-        // Show the inserted repair node so its anchor and goal are visible.
         selectedNodeId = result.insertedNode.id;
-        nodeDeselected = false;
+        screen = "lesson";
       }
-      ensureSelection();
       showError(null);
       renderAll();
     } catch (problem) {
-      if (disposed || signal.aborted) return;
-      showError(
-        `Could not ${decision} the pivot: ${problem instanceof Error ? problem.message : String(problem)}`,
-      );
+      if (!disposed && !signal.aborted) showError(`Could not ${decision} the pivot: ${describeError(problem)}`);
     }
   }
 
   async function discussPivot(pivot: PivotSuggestion, node: PathNode): Promise<void> {
     if (disposed || signal.aborted) return;
     architectOpen = true;
-    renderHeader();
-    // A pivot belongs to this path: discuss it in the path's own Architect
-    // conversation, not in an unsent new-path draft or another path's chat.
+    workspaceOpen = false;
+    syncChrome();
     if (path?.architectChatId && pane.conversationId() !== path.architectChatId) {
       await pane.load(path.architectChatId);
       if (disposed || signal.aborted) return;
-      // The conversation id drives the toggle label; repaint once it is in.
-      renderHeader();
     }
     await pane.discuss(pivotDiscussionPrompt(pivot, node));
   }
 
-  async function startChildSession(kind: ChildSessionKind): Promise<void> {
-    if (disposed || signal.aborted || startingSession || !path || !selectedNodeId) return;
-    startingSession = true;
+  async function startChildSession(
+    kind: ChildSessionKind,
+    nodeId: string | null = selectedNodeId,
+    practiceFocus?: { readonly setId: string; readonly problemId?: string },
+  ): Promise<void> {
+    if (disposed || signal.aborted || startingKind !== null || !path || !nodeId) return;
+    startingKind = kind;
+    renderAll();
     try {
-      await launcher.start({ pathId: path.id, nodeId: selectedNodeId, kind });
+      await launcher.start({
+        pathId: path.id,
+        nodeId,
+        kind,
+        ...(practiceFocus === undefined ? {} : { practiceFocus }),
+      });
       if (disposed || signal.aborted) return;
       await refreshAll();
     } catch (problem) {
-      if (disposed || signal.aborted) return;
-      showError(
-        `Could not start the ${kind} chat: ${problem instanceof Error ? problem.message : String(problem)}`,
-      );
+      if (!disposed && !signal.aborted) showError(`Could not start the ${kind} chat: ${describeError(problem)}`);
     } finally {
-      startingSession = false;
+      startingKind = null;
+      if (!disposed && !signal.aborted) renderAll();
     }
   }
 
@@ -1086,20 +1361,13 @@ export function mountPathHub(
       if (disposed || signal.aborted) return;
       path = result.path;
       await refreshChatStatuses(loadToken, path.id);
-      if (disposed || signal.aborted) return;
       showError(null);
       renderAll();
     } catch (problem) {
-      if (disposed || signal.aborted) return;
-      showError(
-        `Could not unlink the chat: ${problem instanceof Error ? problem.message : String(problem)}`,
-      );
+      if (!disposed && !signal.aborted) showError(`Could not unlink the chat: ${describeError(problem)}`);
     }
   }
 
-  /** A note may be created unlinked or linked to several nodes at once; the
-   * links array is the whole filing decision (workspace.saveNote's optional
-   * links — the only backend surface change in this rework). */
   async function saveWorkspaceNote(input: AddNoteInput): Promise<void> {
     if (disposed || signal.aborted || !path) return;
     try {
@@ -1113,13 +1381,10 @@ export function mountPathHub(
       showError(null);
       await refreshAll();
     } catch (problem) {
-      if (disposed || signal.aborted) return;
-      showError(`Could not save the note: ${problem instanceof Error ? problem.message : String(problem)}`);
+      if (!disposed && !signal.aborted) showError(`Could not save the note: ${describeError(problem)}`);
     }
   }
 
-  /** A dropped (or Architect-uploaded) document: one learner write stores it
-   * in the global source library and files the node-linked manifest entry. */
   async function saveWorkspaceSource(input: AddSourceInput): Promise<void> {
     if (disposed || signal.aborted || !path) return;
     try {
@@ -1133,18 +1398,11 @@ export function mountPathHub(
       showError(null);
       await refreshAll();
     } catch (problem) {
-      if (disposed || signal.aborted) return;
-      showError(`Could not file the document: ${problem instanceof Error ? problem.message : String(problem)}`);
+      if (!disposed && !signal.aborted) showError(`Could not file the document: ${describeError(problem)}`);
     }
   }
 
-  /** Learner filing from the pane's node picker: the picker sends the item's
-   * whole links array (new links rel informs), so one save covers link and
-   * unlink across several nodes at once. */
-  async function setWorkspaceItemLinks(
-    itemId: string,
-    links: readonly WorkspaceItemLink[],
-  ): Promise<void> {
+  async function setWorkspaceItemLinks(itemId: string, links: readonly WorkspaceItemLink[]): Promise<void> {
     if (disposed || signal.aborted || !path) return;
     try {
       await ctx.call("workspace.updateItemMeta", {
@@ -1156,17 +1414,12 @@ export function mountPathHub(
       showError(null);
       await refreshAll();
     } catch (problem) {
-      if (disposed || signal.aborted) return;
-      showError(`Could not save the links: ${problem instanceof Error ? problem.message : String(problem)}`);
+      if (!disposed && !signal.aborted) showError(`Could not save the links: ${describeError(problem)}`);
     }
   }
 
-  /** Lazy content read, used only when the learner opens an item in the pane's
-   * viewer: the ledger itself never fetches item content. */
   async function readWorkspaceItem(itemId: string): Promise<string | null> {
-    if (disposed || signal.aborted || !path) {
-      throw new Error("The path is not available.");
-    }
+    if (disposed || signal.aborted || !path) throw new Error("The path is not available.");
     const result = await ctx.call<{ content: string | null }>("workspace.readItem", {
       pathId: path.id,
       itemId,
@@ -1174,42 +1427,21 @@ export function mountPathHub(
     return result.content ?? null;
   }
 
-  /** Reveal the selected path's workspace folder in the host OS file manager
-   * (workspace.openDirectory). A failure surfaces in the hub's error line; a
-   * success opens the folder and changes nothing. */
   async function openWorkspaceDirectory(pathId: string): Promise<void> {
-    if (disposed || signal.aborted) return;
     try {
       await ctx.call("workspace.openDirectory", { pathId });
-      if (disposed || signal.aborted) return;
-      showError(null);
+      if (!disposed && !signal.aborted) showError(null);
     } catch (problem) {
-      if (disposed || signal.aborted) return;
-      showError(
-        `Could not open the workspace folder: ${
-          problem instanceof Error ? problem.message : String(problem)
-        }`,
-      );
+      if (!disposed && !signal.aborted) showError(`Could not open the workspace folder: ${describeError(problem)}`);
     }
   }
 
-  /** Hand one item's content file to the OS (workspace.openItem): the system
-   * opens the learner's chosen application, prompting for one wherever no
-   * default is registered. A failure surfaces in the hub's error line; a
-   * success changes nothing in the store. */
   async function openWorkspaceItem(pathId: string, itemId: string): Promise<void> {
-    if (disposed || signal.aborted) return;
     try {
       await ctx.call("workspace.openItem", { pathId, itemId });
-      if (disposed || signal.aborted) return;
-      showError(null);
+      if (!disposed && !signal.aborted) showError(null);
     } catch (problem) {
-      if (disposed || signal.aborted) return;
-      showError(
-        `Could not open the item in an editor: ${
-          problem instanceof Error ? problem.message : String(problem)
-        }`,
-      );
+      if (!disposed && !signal.aborted) showError(`Could not open the item in an editor: ${describeError(problem)}`);
     }
   }
 
@@ -1221,156 +1453,47 @@ export function mountPathHub(
       showError(null);
       await refreshAll();
     } catch (problem) {
-      if (disposed || signal.aborted) return;
-      showError(`Could not delete the item: ${problem instanceof Error ? problem.message : String(problem)}`);
+      if (!disposed && !signal.aborted) showError(`Could not delete the item: ${describeError(problem)}`);
     }
   }
 
   async function exportCurrentPath(format: ExportFormat): Promise<void> {
     if (disposed || signal.aborted || path === null) return;
     try {
-      const exported = await ctx.call<ExportedLearningPath>("paths.export", {
-        pathId: path.id,
-        format,
-      });
+      const exported = await ctx.call<ExportedLearningPath>("paths.export", { pathId: path.id, format });
       if (disposed || signal.aborted) return;
       (options.onExport ?? ((item) => triggerBrowserDownload(document, item)))(exported);
       showError(null);
     } catch (problem) {
-      if (disposed || signal.aborted) return;
-      showError(
-        `Could not export the learning path: ${problem instanceof Error ? problem.message : String(problem)}`,
-      );
+      if (!disposed && !signal.aborted) showError(`Could not export the learning path: ${describeError(problem)}`);
     }
   }
 
-  const createButton = ctx.ui.mountButton(
-    createHost,
-    {
-      label: "Create a Path",
-      variant: "default",
-      size: "sm",
-      onClick: () => {
-        if (signal.aborted || disposed) return;
-        // Opening the pane on a fresh draft is creation, not refinement: the
-        // toggle label stays off, and pressing Refine Path still loads the
-        // selected path's conversation. Render only after the draft is open,
-        // or the label still reads the conversation startNew cleared.
-        architectOpen = true;
-        pane.startNew();
-        renderHeader();
-      },
-    },
-    { signal },
+  handles.push(
+    ctx.ui.mountButton(
+      libraryCreateHost,
+      { label: "Create a Path", variant: "default", size: "sm", onClick: () => openArchitectCreate() },
+      { signal },
+    ),
   );
-  handles.push(createButton);
 
-  const refineButton = ctx.ui.mountButton(
-    refineHost,
-    {
-      label: "Refine Path",
-      variant: "outline",
-      size: "sm",
-      onClick: async () => {
-        if (signal.aborted || disposed) return;
-        // Already refining the selected path: the toggle closes the pane.
-        if (architectOpen && path?.architectChatId === pane.conversationId()) {
-          architectOpen = false;
-          renderHeader();
-          return;
-        }
-        architectOpen = true;
-        renderHeader();
-        // Refine Path always means the selected path's conversation, even over
-        // an unsent draft or a new-path run in progress.
-        if (path?.architectChatId) {
-          if (pane.conversationId() !== path.architectChatId) await pane.load(path.architectChatId);
-        } else if (!pane.conversationId()) {
-          pane.startNew();
-        }
-        // The conversation id drives the toggle label; repaint once it is in.
-        renderHeader();
+  handles.push(
+    ctx.ui.mountButton(
+      workspaceCloseHost,
+      {
+        label: "Close workspace",
+        variant: "ghost",
+        size: "xs",
+        onClick: () => {
+          if (!signal.aborted && !disposed) {
+            workspaceOpen = false;
+            syncChrome();
+          }
+        },
       },
-    },
-    { signal },
+      { signal },
+    ),
   );
-  handles.push(refineButton);
-
-  const exportButton = ctx.ui.mountButton(
-    exportHost,
-    {
-      label: "Export Path",
-      variant: "outline",
-      size: "sm",
-      onClick: () => {
-        if (signal.aborted || disposed || path === null) return;
-        const handle = ctx.ui.openMenu(
-          exportHost,
-          {
-            label: "Export learning path",
-            preferredSide: "down",
-            items: [
-              {
-                key: "export-json",
-                label: "Export as JSON",
-                onSelect: () => void exportCurrentPath("json"),
-              },
-              {
-                key: "export-markdown",
-                label: "Export as Markdown",
-                onSelect: () => void exportCurrentPath("markdown"),
-              },
-            ],
-          },
-          { signal },
-        );
-        handles.push(handle);
-      },
-    },
-    { signal },
-  );
-  handles.push(exportButton);
-
-  const inspectorExpandButton = ctx.ui.mountButton(
-    inspectorExpandHost,
-    {
-      label: "Expand",
-      title: "Stretch the window across the hub",
-      variant: "outline",
-      size: "icon-xs",
-      icon: EXPAND_ICON,
-      iconOnly: true,
-      onClick: () => {
-        if (signal.aborted || disposed) return;
-        toggleInspectorExpanded(!inspectorExpanded);
-      },
-    },
-    { signal },
-  );
-  handles.push(inspectorExpandButton);
-
-  const inspectorCloseButton = ctx.ui.mountButton(
-    inspectorCloseHost,
-    {
-      label: "Close",
-      title: "Close",
-      variant: "outline",
-      size: "icon-xs",
-      icon: CLOSE_ICON,
-      iconOnly: true,
-      onClick: () => {
-        if (signal.aborted || disposed) return;
-        selectNode(null);
-      },
-    },
-    { signal },
-  );
-  handles.push(inspectorCloseButton);
-
-  pathSelect.addEventListener("change", () => {
-    if (signal.aborted || disposed) return;
-    void selectPath(pathSelect.value);
-  });
 
   const offNotification = ctx.onNotification((event) => {
     if (signal.aborted || disposed) return;
@@ -1384,6 +1507,23 @@ export function mountPathHub(
       void refreshAll();
       return;
     }
+    if (event.topic === EVENT_PRACTICE_CHANGED) {
+      if (!path) return;
+      void (async () => {
+        await refreshPractice(loadToken, path.id);
+        if (!disposed && !signal.aborted) renderAll();
+        if (screen === "practice" && selectedPracticeSetId) void loadWorksheet(selectedPracticeSetId);
+      })();
+      return;
+    }
+    if (event.topic === EVENT_SCRAPES_CHANGED) {
+      void pane.refreshScrapes();
+      void (async () => {
+        await refreshScrapes(loadToken);
+        if (!disposed && !signal.aborted) renderAll();
+      })();
+      return;
+    }
     if (event.topic === EVENT_ARCHITECT_CHANGED) {
       const data = event.data as { id?: unknown; messageCount?: unknown } | undefined;
       const id = typeof data?.id === "string" ? data.id : null;
@@ -1395,15 +1535,10 @@ export function mountPathHub(
   const offNavigation = subscribePathHubTarget((target) => {
     if (signal.aborted || disposed) return;
     consumePathHubTarget();
-    nodeDeselected = false;
-    if (path?.id === target.pathId) {
-      selectedPathId = target.pathId;
-      selectedNodeId = target.nodeId;
-      renderAll();
-      return;
-    }
     selectedPathId = target.pathId;
     selectedNodeId = target.nodeId;
+    nodeHistory = [];
+    screen = "lesson";
     void refreshAll();
   });
 
@@ -1414,31 +1549,18 @@ export function mountPathHub(
     if (id) void pane.load(id);
   });
 
-  // A host resize can rewrap the header (its height changes with the goal
-  // text), and scrolling the page moves the hub past the viewport top, so the
-  // floating window re-pins instead of drifting out of view. Scroll events do
-  // not bubble, but the capture listener still sees them from any host
-  // scroll container. The workspace pane needs no pinning: it is a grid
-  // column, and the page scrolls it like every other pane.
-  const onViewChange = (): void => {
-    if (!disposed && !signal.aborted && !inspectorContainer.hidden) positionInspector();
-  };
-  const defaultView = document.defaultView;
-  if (defaultView) defaultView.addEventListener("resize", onViewChange);
-  document.addEventListener("scroll", onViewChange, { capture: true, passive: true });
-
   const onAbort = (): void => {
     if (disposed) return;
     disposed = true;
     loadToken += 1;
+    worksheetToken += 1;
     offNotification();
     offNavigation();
     offResync();
-    if (defaultView) defaultView.removeEventListener("resize", onViewChange);
-    document.removeEventListener("scroll", onViewChange, { capture: true });
-    for (const handle of handles.reverse()) handle.dispose();
-    handles.length = 0;
-    disposeCards();
+    disposeHandleList(handles);
+    disposeHandleList(roadmapHandles);
+    disposeHandleList(lessonHandles);
+    disposeHandleList(practiceHandles);
     inspector.dispose();
     workspacePane.dispose();
     overview.dispose();

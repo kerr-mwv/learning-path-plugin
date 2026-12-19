@@ -75,15 +75,24 @@ function cardButton(fixture: ReturnType<typeof createViewFixture>, pathId: strin
   return record;
 }
 
-test("the overview renders one honest-inventory card per path and none when empty", async () => {
+function folderRow(root: HTMLElement, label: string): HTMLElement {
+  const row = [...root.querySelectorAll<HTMLElement>(".lp-overview-folder-row")].find((candidate) =>
+    candidate.querySelector(".lp-overview-folder-name")?.textContent === label,
+  );
+  assert.ok(row, `Missing folder row ${label}`);
+  return row;
+}
+
+test("the library overview is immediately visible and renders one honest-inventory card per path", async () => {
   const fixture = createViewFixture({
     paths: [makePath(), makeTaggedPath("path-two", ["field:systems"])],
     conversations: [snapshot("chat-architect")],
   });
   try {
     await mounted(fixture);
-    const pane = fixture.root.querySelector<HTMLElement>(".lp-overview-pane")!;
-    assert.equal(pane.hidden, false);
+    assert.equal(fixture.root.querySelector<HTMLElement>(".lp-library-screen")!.hidden, false, "the library is the first screen");
+    const overview = fixture.root.querySelector<HTMLElement>(".lp-overview")!;
+    assert.ok(overview, "the overview is the library body");
 
     const cards = overviewCards(fixture.root);
     assert.equal(cards.length, 2);
@@ -103,11 +112,8 @@ test("the overview renders one honest-inventory card per path and none when empt
     );
     const second = cards.find((card) => card.getAttribute("data-path-id") === "path-two")!;
     assert.match(second.textContent ?? "", /field:systems/);
-    assert.doesNotMatch(pane.textContent ?? "", /%|streak|day|hour|due/i);
-    assert.ok(
-      fixture.root.querySelectorAll(".lp-distribution-segment").length === 6,
-      "each card draws a three-segment distribution strip",
-    );
+    assert.doesNotMatch(overview.textContent ?? "", /%|streak|day|hour|due/i);
+    assert.equal(fixture.root.querySelectorAll(".lp-distribution-segment").length, 6, "each card draws a three-segment distribution strip");
     const strip = first.querySelector(".lp-distribution")!;
     assert.equal(strip.getAttribute("aria-label"), "1 consolidated · 2 in progress · 3 unstarted");
 
@@ -121,18 +127,25 @@ test("the overview renders one honest-inventory card per path and none when empt
     assert.equal(edit.props.iconOnly, true, "Edit tags reads as a glyph, not words");
     assert.match(String(edit.props.icon ?? ""), /<svg/, "the glyph is the tag icon");
     assert.match(String(edit.props.title ?? ""), /Edit tags — Linear algebra/, "hover carries the words");
+
+    const secondCard = fixture.root.querySelector<HTMLElement>('.lp-path-card[data-path-id="path-two"]')!;
+    fire(secondCard, "click");
+    await fixture.flush();
+    await fixture.flush();
+    assert.equal(fixture.root.querySelector<HTMLElement>(".lp-roadmap-screen")!.hidden, false, "selecting a path opens its roadmap");
+    assert.equal(fixture.root.querySelector<HTMLElement>(".lp-library-screen")!.hidden, true, "the library leaves focus");
   } finally {
     fixture.restore();
   }
 });
 
-test("an empty hub keeps a single empty state and hides the overview", async () => {
+test("an empty library offers creation without inventing cards or search chrome", async () => {
   const fixture = createViewFixture();
   try {
     await mounted(fixture);
-    const pane = fixture.root.querySelector<HTMLElement>(".lp-overview-pane")!;
-    assert.equal(pane.hidden, true, "no dashboard over zero paths");
-    assert.match(fixture.root.textContent ?? "", /No learning paths yet/);
+    assert.equal(fixture.root.querySelector<HTMLElement>(".lp-library-screen")!.hidden, false);
+    assert.match(fixture.root.textContent ?? "", /Create a course roadmap from a source, PDF, or goal\./);
+    assert.ok(fixture.all("mountButton").some((record) => record.props.label === "Create a Path"));
     assert.equal(overviewCards(fixture.root).length, 0);
     assert.equal(
       fixture.root.querySelector(".lp-search-input"),
@@ -144,26 +157,24 @@ test("an empty hub keeps a single empty state and hides the overview", async () 
   }
 });
 
-test("a card click selects that path, like the header select", async () => {
+test("a card click opens that path's roadmap through the authoritative refetch", async () => {
   const fixture = createViewFixture({
     paths: [makePath(), makeTaggedPath("path-two", [])],
     conversations: [snapshot("chat-architect")],
   });
   try {
     await mounted(fixture);
-    const before = fixture.calls.filter((call) => call.name === "paths.get").length;
     await cardButton(fixture, "path-two", "Path path-two").props.onClick();
+    await fixture.flush();
     await fixture.flush();
 
     assert.deepEqual(
       fixture.calls.filter((call) => call.name === "paths.get").at(-1)?.input,
       { id: "path-two" },
     );
-    const select = fixture.root.querySelector<HTMLSelectElement>(".lp-path-select")!;
-    const chosen = [...select.options].find((option) => option.selected);
-    assert.equal(chosen?.value, "path-two");
-    assert.match(fixture.root.querySelector<HTMLElement>(".lp-goal")!.textContent ?? "", /Goal for path-two/);
-    assert.ok(before >= 1, "the overview never bypasses the authoritative refetch");
+    assert.equal(fixture.root.querySelector<HTMLElement>(".lp-roadmap-screen")!.hidden, false);
+    assert.match(fixture.root.querySelector<HTMLElement>(".lp-roadmap-screen .lp-course-page-title")!.textContent ?? "", /Path path-two roadmap/);
+    assert.match(fixture.root.querySelector<HTMLElement>(".lp-course-goal")!.textContent ?? "", /Goal for path-two/);
     const selected = overviewCards(fixture.root).find((card) => card.classList.contains("lp-path-card-selected"));
     assert.equal(selected?.dataset.pathId, "path-two");
   } finally {
@@ -171,7 +182,7 @@ test("a card click selects that path, like the header select", async () => {
   }
 });
 
-test("clicking anywhere on a card selects the path; a card's buttons keep their own action", async () => {
+test("clicking anywhere on a card opens the path; a card's buttons keep their own action", async () => {
   const fixture = createViewFixture({
     paths: [makePath(), makeTaggedPath("path-two", [])],
     conversations: [snapshot("chat-architect")],
@@ -181,12 +192,13 @@ test("clicking anywhere on a card selects the path; a card's buttons keep their 
     const card = fixture.root.querySelector<HTMLElement>('.lp-path-card[data-path-id="path-two"]')!;
     fire(card, "click");
     await fixture.flush();
+    await fixture.flush();
 
     assert.deepEqual(
       fixture.calls.filter((call) => call.name === "paths.get").at(-1)?.input,
       { id: "path-two" },
     );
-    assert.match(fixture.root.querySelector<HTMLElement>(".lp-goal")!.textContent ?? "", /Goal for path-two/);
+    assert.match(fixture.root.querySelector<HTMLElement>(".lp-course-goal")!.textContent ?? "", /Goal for path-two/);
     const selected = fixture.root.querySelector<HTMLElement>(".lp-path-card-selected");
     assert.equal(selected?.getAttribute("data-path-id"), "path-two");
 
@@ -550,7 +562,7 @@ test("Edit tags shows precise inline errors and never saves invalid filing", asy
   }
 });
 
-test("the folder picker shows one hierarchy with subtree counts and filters cards", async () => {
+test("the folder rail shows one hierarchy with subtree counts and filters cards", async () => {
   const fixture = createViewFixture({
     paths: [
       makeFiledPath("path-exam-a", "exam/step-2", ["math"]),
@@ -562,23 +574,21 @@ test("the folder picker shows one hierarchy with subtree counts and filters card
   });
   try {
     await mounted(fixture);
-    const picker = () => fixture.root.querySelector<HTMLSelectElement>(".lp-overview-folder")!;
-    const select = picker();
-    assert.ok(select, "the folder picker always renders");
-    const values = [...select.options].map((option) => option.value);
-    const unfiled = values.find((value) => value.startsWith("\u0000"))!;
+    const rail = fixture.root.querySelector<HTMLElement>(".lp-overview-folder-rail");
+    assert.ok(rail, "the folder rail always renders");
+    const rows = [...rail.querySelectorAll<HTMLElement>(".lp-overview-folder-row")];
     assert.deepEqual(
-      values.filter((value) => value !== "" && value !== unfiled),
-      ["exam", "exam/step-2", "field", "field/systems"],
+      rows.map((row) => row.querySelector(".lp-overview-folder-name")?.textContent),
+      ["All paths", "exam", "step-2", "field", "systems", "Unfiled"],
       "nested folders list as one depth-first hierarchy",
     );
-    const labelFor = (needle: string) =>
-      [...select.options].find((option) => (option.textContent ?? "").includes(needle))!;
-    assert.match(labelFor("All paths").textContent ?? "", /All paths \(4\)/);
-    assert.match(labelFor("Unfiled").textContent ?? "", /Unfiled \(1\)/);
-    assert.match(labelFor("exam").textContent ?? "", /exam \(2\)/);
-    assert.match(labelFor("step-2").textContent ?? "", /step-2 \(2\)/);
-    assert.match(labelFor("systems").textContent ?? "", /systems \(1\)/);
+    assert.equal(rows[1]!.style.getPropertyValue("--lp-folder-depth"), "0");
+    assert.equal(rows[2]!.style.getPropertyValue("--lp-folder-depth"), "1");
+    assert.match(rows[0]!.textContent ?? "", /4 paths/);
+    assert.match(folderRow(fixture.root, "Unfiled").textContent ?? "", /1 path/);
+    assert.match(folderRow(fixture.root, "exam").textContent ?? "", /2 paths/);
+    assert.match(folderRow(fixture.root, "step-2").textContent ?? "", /2 paths/);
+    assert.match(folderRow(fixture.root, "systems").textContent ?? "", /1 path/);
 
     const cardIds = () => overviewCards(fixture.root).map((card) => card.dataset.pathId).sort();
     assert.match(
@@ -588,15 +598,15 @@ test("the folder picker shows one hierarchy with subtree counts and filters card
     );
 
     const before = fixture.calls.filter((call) => call.name === "paths.list").length;
-    setSelect(picker(), "exam");
+    fire(folderRow(fixture.root, "exam"), "click");
     assert.deepEqual(cardIds(), ["path-exam-a", "path-exam-b"], "a parent folder includes its subtree");
-    setSelect(picker(), "exam/step-2");
+    fire(folderRow(fixture.root, "step-2"), "click");
     assert.deepEqual(cardIds(), ["path-exam-a", "path-exam-b"]);
-    setSelect(picker(), "field");
+    fire(folderRow(fixture.root, "field"), "click");
     assert.deepEqual(cardIds(), ["path-field"]);
-    setSelect(picker(), unfiled);
+    fire(folderRow(fixture.root, "Unfiled"), "click");
     assert.deepEqual(cardIds(), ["path-plain"], "unfiled paths stay reachable under Unfiled");
-    setSelect(picker(), "");
+    fire(folderRow(fixture.root, "All paths"), "click");
     assert.deepEqual(cardIds(), ["path-exam-a", "path-exam-b", "path-field", "path-plain"]);
     assert.equal(
       fixture.calls.filter((call) => call.name === "paths.list").length,
@@ -608,7 +618,7 @@ test("the folder picker shows one hierarchy with subtree counts and filters card
   }
 });
 
-test("the folder filter composes with the tag group filter", async () => {
+test("the folder rail composes with the tag group filter", async () => {
   const fixture = createViewFixture({
     paths: [
       makeFiledPath("path-exam-math", "exam/step-2", ["math"]),
@@ -619,9 +629,8 @@ test("the folder filter composes with the tag group filter", async () => {
   });
   try {
     await mounted(fixture);
-    const picker = () => fixture.root.querySelector<HTMLSelectElement>(".lp-overview-folder")!;
     const tagPicker = () => fixture.root.querySelector<HTMLSelectElement>(".lp-overview-filter")!;
-    setSelect(picker(), "exam");
+    fire(folderRow(fixture.root, "exam"), "click");
     setSelect(tagPicker(), "math");
     assert.deepEqual(
       overviewCards(fixture.root).map((card) => card.dataset.pathId),
@@ -630,7 +639,7 @@ test("the folder filter composes with the tag group filter", async () => {
     );
     setSelect(tagPicker(), "physics");
     assert.deepEqual(overviewCards(fixture.root).map((card) => card.dataset.pathId), ["path-exam-physics"]);
-    setSelect(picker(), "field");
+    fire(folderRow(fixture.root, "field"), "click");
     assert.equal(overviewCards(fixture.root).length, 0);
     assert.match(fixture.root.textContent ?? "", /No paths match both the folder and tag filters/);
   } finally {
@@ -729,7 +738,7 @@ test("aborting the hub disposes every overview widget and listener", async () =>
     await mounted(fixture);
     const recordsBefore = fixture.records.length;
     const liveOverview = fixture.records.filter(
-      (record) => record.container.closest(".lp-overview-pane") !== null,
+      (record) => record.container.closest(".lp-overview") !== null,
     );
     assert.ok(liveOverview.length > 0, "cards own buttons and badges");
 
@@ -812,7 +821,7 @@ function countLine(root: HTMLElement): HTMLElement {
   return line;
 }
 
-test("40 paths: five cards per page, honest counts, deterministic sorts across pages", async () => {
+test("40 paths: six cards per page, honest counts, deterministic sorts across pages", async () => {
   const fixture = createViewFixture({
     paths: makeScalePaths(),
     conversations: [snapshot("chat-architect")],
@@ -820,12 +829,12 @@ test("40 paths: five cards per page, honest counts, deterministic sorts across p
   try {
     await mounted(fixture);
 
-    // Paging is presentation, not hiding: five cards at a time, every path
+    // Paging is presentation, not hiding: six cards at a time, every path
     // reachable through an honest pager, the count line always totals the
     // whole filtered set.
-    assert.equal(overviewCards(fixture.root).length, 5);
+    assert.equal(overviewCards(fixture.root).length, 6);
     assert.equal(countLine(fixture.root).textContent, "40 of 40 paths");
-    assert.match(pagerStatus(fixture.root), /Page 1 of 8/);
+    assert.match(pagerStatus(fixture.root), /Page 1 of 7/);
     assert.equal(pagerButton(fixture, "Previous").props.disabled, true);
     assert.equal(pagerButton(fixture, "Next").props.disabled, false);
 
@@ -856,7 +865,7 @@ test("40 paths: five cards per page, honest counts, deterministic sorts across p
       updatedOrder,
       [...expectedUpdated.map((index) => `scale-${String(index).padStart(2, "0")}`), "scale-01", "scale-00"],
     );
-    assert.match(pagerStatus(fixture.root), /Page 8 of 8/);
+    assert.match(pagerStatus(fixture.root), /Page 7 of 7/);
     assert.equal(pagerButton(fixture, "Next").props.disabled, true);
 
     // The group picker states a count per entry, plus the total.

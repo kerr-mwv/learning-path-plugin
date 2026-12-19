@@ -19,7 +19,7 @@ import { clearPathHubTarget } from "../src/session-navigation.ts";
 import type { NativeSessionHost } from "../src/native-session-host.ts";
 import type { WorkspaceManifest } from "../src/domain.ts";
 import { ITEM_ID, ITEM_ID_2, makeItem, makePath } from "./fixtures.ts";
-import { createViewFixture, fire, selectRoadmapCard } from "./view-host.ts";
+import { createViewFixture, fire, openFirstPath, selectRoadmapCard } from "./view-host.ts";
 import type { MountRecord, ViewFixture } from "./view-host.ts";
 
 function fakeHost(): NativeSessionHost {
@@ -38,6 +38,7 @@ async function mounted(fixture: ViewFixture): Promise<HTMLElement> {
   mountPathHub(fixture.context, fixture.root, fixture.context.signal, { sessionHost: fakeHost() });
   await fixture.flush();
   await fixture.flush();
+  if (fixture.paths.size > 0) await openFirstPath(fixture);
   return fixture.root;
 }
 
@@ -89,10 +90,10 @@ function inspector(root: HTMLElement): HTMLElement {
   return element;
 }
 
-/** The floating window that carries the node details and the ledger tab. */
+/** The course workspace drawer that now carries the ledger. */
 function inspectorPane(root: HTMLElement): HTMLElement {
-  const element = root.querySelector<HTMLElement>(".lp-inspector-pane");
-  assert.ok(element, "the floating details window is rendered");
+  const element = root.querySelector<HTMLElement>(".lp-workspace-drawer");
+  assert.ok(element, "the workspace drawer is rendered");
   return element;
 }
 
@@ -158,24 +159,26 @@ async function expandRow(fixture: ViewFixture, index: number): Promise<void> {
   await fixture.flush();
 }
 
-/** Switch the floating window to its Workspace ledger tab. The ledger is a
- * view of the window the learner already has open, one tab click away. */
+/** Open the course workspace drawer. The ledger is a course-level surface,
+ * independent of whether a lesson is currently focused. */
 async function openLedgerTab(fixture: ViewFixture): Promise<void> {
-  const tab = inspectorTab(fixture.root, /^Workspace ledger/);
-  tab.click();
+  const record = fixture.all("mountButton").filter((entry) => entry.props.label === "Workspace").at(-1);
+  assert.ok(record, "Missing Workspace action");
+  await record!.props.onClick();
+  await fixture.flush();
   await fixture.flush();
   const body = workspaceBody(fixture.root);
-  assert.equal(body.hidden, false, "the workspace tab shows the ledger");
+  assert.equal(body.hidden, false, "the workspace drawer shows the ledger");
   assert.ok(
     inspectorPane(fixture.root).contains(body),
-    "the ledger lives inside the floating details window",
+    "the ledger lives inside the workspace drawer",
   );
 }
 
 const initialItem = (overrides = {}) =>
   makeItem({ links: [{ to: "n-skill", rel: "informs" }], ...overrides });
 
-test("the window carries a details tab and a workspace tab; switching and closing behave", async () => {
+test("lesson details and the workspace drawer are separate surfaces; the drawer opens, counts and closes", async () => {
   const path = makePath();
   const fixture = createViewFixture({
     paths: [path],
@@ -186,22 +189,12 @@ test("the window carries a details tab and a workspace tab; switching and closin
     selectRoadmapCard(fixture.root, "n-skill");
     await fixture.flush();
 
-    // The floating window opens on the details tab; the ledger is one tab
-    // click away, with the honest item count carried in the tab's own label.
-    const pane = inspectorPane(fixture.root);
-    assert.equal(pane.hidden, false, "selecting a node opens the floating window");
-    const detailsTab = inspectorTab(fixture.root, /^Node details/);
-    assert.equal(detailsTab.getAttribute("aria-pressed"), "true", "details is the default tab");
-    assert.equal(workspaceBody(fixture.root).hidden, true, "the ledger starts hidden");
-    assert.match(inspectorTab(fixture.root, /^Workspace ledger/).textContent ?? "", /1 item/);
+    assert.equal(inspector(fixture.root).dataset.nodeId, "n-skill", "the focused lesson owns the node details");
+    assert.equal(fixture.root.querySelector<HTMLElement>(".lp-workspace-drawer")!.hidden, true, "the workspace starts as a closed drawer");
 
     await openLedgerTab(fixture);
-    assert.equal(
-      inspectorTab(fixture.root, /^Node details/).getAttribute("aria-pressed"),
-      "false",
-      "the details tab stands down",
-    );
-    assert.equal(ledgerRows(fixture).length, 1, "the ledger tab carries the tree");
+    const pane = inspectorPane(fixture.root);
+    assert.equal(ledgerRows(fixture).length, 1, "the drawer carries the ledger tree");
     assert.match(workspaceBody(fixture.root).textContent ?? "", /1 item/);
 
     // The header's affordances are icon-only (+, folder): the label stays the
@@ -219,29 +212,14 @@ test("the window carries a details tab and a workspace tab; switching and closin
       "the filing strip's picker keeps its words",
     );
 
-    // Switching back shows the node details again, without losing anything.
-    inspectorTab(fixture.root, /^Node details/).click();
-    await fixture.flush();
-    assert.equal(workspaceBody(fixture.root).hidden, true, "the ledger tab hides");
-    assert.ok(inspector(fixture.root).dataset.nodeId === "n-skill", "the details are back in view");
-
-    // The window's own Close dismisses it; reopening starts on details again.
-    await openLedgerTab(fixture);
-    const close = button(fixture, "Close").filter((record) => pane.contains(record.container))[0]!;
+    const close = button(fixture, "Close workspace").filter((record) => pane.contains(record.container))[0]!;
     await close.props.onClick();
     await fixture.flush();
-    assert.equal(pane.hidden, true, "Close dismisses the whole window");
-    assert.equal(
-      inspectorTab(fixture.root, /^Node details/).getAttribute("aria-pressed"),
-      "true",
-      "a closed window resets to the details tab",
-    );
+    assert.equal(fixture.root.querySelector<HTMLElement>(".lp-workspace-drawer")!.hidden, true, "Close dismisses the workspace drawer");
+    assert.equal(inspector(fixture.root).dataset.nodeId, "n-skill", "closing the drawer leaves lesson details intact");
 
-    selectRoadmapCard(fixture.root, "n-concept");
-    await fixture.flush();
-    assert.equal(pane.hidden, false);
-    assert.equal(workspaceBody(fixture.root).hidden, true, "the details tab is the fresh default");
     await openLedgerTab(fixture);
+    assert.equal(ledgerRows(fixture).length, 1, "reopening restores the course ledger");
   } finally {
     clearPathHubTarget();
     fixture.restore();
@@ -283,9 +261,9 @@ test("the tree lists items newest last with honest counts and no unread or new s
     assert.match(filedTextOf(rows[1]!), /unlinked/);
     assert.match(workspaceBody(fixture.root).textContent ?? "", /2 items/);
     assert.match(
-      inspectorTab(fixture.root, /^Workspace ledger/).textContent ?? "",
+      workspaceBody(fixture.root).textContent ?? "",
       /2 items/,
-      "the tab's label counts honestly too",
+      "the drawer header counts honestly too",
     );
 
     // The guardrail sweep runs over the ledger's DOM text and the tree's
@@ -895,7 +873,7 @@ test("Select from computer files a picked document through the same filing dialo
   }
 });
 
-test("the ledger is the floating window's second tab: same window, same Expand, long note reads whole", async () => {
+test("the workspace drawer reads a long note whole and close/reopen does not refetch it", async () => {
   const path = makePath();
   const longBody = `# Long note\n\n${"paragraph of the learner's own writing.\n\n".repeat(40)}`;
   const fixture = createViewFixture({
@@ -904,46 +882,37 @@ test("the ledger is the floating window's second tab: same window, same Expand, 
   });
   try {
     await mounted(fixture);
-    selectRoadmapCard(fixture.root, "n-skill");
-    const pane = inspectorPane(fixture.root);
     await openLedgerTab(fixture);
     assert.ok(
       fixture.all("mountButton").every((record) => !/fullscreen/i.test(String(record.props.label ?? ""))),
-      "no fullscreen affordance anywhere: the window's Expand is the one big-surface toggle",
+      "no fullscreen affordance anywhere",
     );
 
     // The long note reads whole: the preview expands in place inside the
-    // window's own scroller — no bounded viewer window caps it.
+    // drawer's own scroller — no bounded viewer window caps it.
     await expandRow(fixture, 0);
     const markdown = fixture.all("mountMarkdown").at(-1);
-    assert.ok(markdown, "the preview renders inside the window");
+    assert.ok(markdown, "the preview renders inside the drawer");
     assert.equal(markdown!.props.text, longBody, "the full text is one read, one render");
+    assert.equal(calls(fixture, "workspace.readItem").length, 1);
 
-    // The window's Expand stretches the ledger exactly as it does the
-    // details, and the ledger keeps its place across the toggle.
-    const expand = fixture
-      .all("mountButton")
-      .filter((record) => record.props.label === "Expand" && pane.contains(record.container))[0]!;
-    await expand.props.onClick();
+    // Closing the drawer does not destroy the pane's expansion state. Reopening
+    // shows the same mounted ledger without another content read.
+    const pane = inspectorPane(fixture.root);
+    const close = button(fixture, "Close workspace").filter((record) => pane.contains(record.container))[0]!;
+    await close.props.onClick();
     await fixture.flush();
-    assert.ok(pane.classList.contains("lp-inspector-expanded"), "Expand stretches the window with the ledger in it");
-    assert.equal(ledgerRows(fixture)[0]!.disclosure!.expanded, true, "the preview survives the toggle");
-    const restore = fixture
-      .all("mountButton")
-      .filter((record) => record.props.label === "Restore" && pane.contains(record.container))[0]!;
-    await restore.props.onClick();
-    await fixture.flush();
-    assert.ok(!pane.classList.contains("lp-inspector-expanded"));
+    assert.equal(fixture.root.querySelector<HTMLElement>(".lp-workspace-drawer")!.hidden, true);
+    await openLedgerTab(fixture);
+    assert.equal(ledgerRows(fixture)[0]!.disclosure!.expanded, true, "the preview survives close/reopen");
+    assert.equal(calls(fixture, "workspace.readItem").length, 1, "no refetch across drawer close/reopen");
 
-    // Collapsing the preview never re-reads; switching tabs keeps the ledger
-    // mounted, hidden, one click away.
+    // Collapsing and re-expanding uses the pane's cache rather than rereading.
     await ledgerRows(fixture)[0]!.disclosure!.onChange(false);
     await fixture.flush();
-    inspectorTab(fixture.root, /^Node details/).click();
+    await ledgerRows(fixture)[0]!.disclosure!.onChange(true);
     await fixture.flush();
-    assert.equal(workspaceBody(fixture.root).hidden, true, "the details tab hides the ledger");
-    await openLedgerTab(fixture);
-    assert.equal(calls(fixture, "workspace.readItem").length, 1, "no refetch across tab switches");
+    assert.equal(calls(fixture, "workspace.readItem").length, 1);
   } finally {
     clearPathHubTarget();
     fixture.restore();

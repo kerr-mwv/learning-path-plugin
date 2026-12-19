@@ -113,6 +113,10 @@ export interface HostOptions {
   /** Replace the application opener behind workspace.openItem; the default
    * records into `openedFiles` and spawns nothing. */
   readonly openWithApplicationChooser?: (file: string) => Promise<void>;
+  /** Replace the OpenCode ACP runner in tests. */
+  readonly runOpenCodeTask?: (options: any) => Promise<any>;
+  /** Replace the OpenCode ACP probe in tests. */
+  readonly probeOpenCode?: (options: any) => Promise<any>;
 }
 
 export function createHost(options: HostOptions = {}): TestHost {
@@ -320,6 +324,8 @@ export function createHost(options: HostOptions = {}): TestHost {
       (async (file: string) => {
         openedFiles.push(file);
       }),
+    ...(options.runOpenCodeTask === undefined ? {} : { runOpenCodeTask: options.runOpenCodeTask }),
+    ...(options.probeOpenCode === undefined ? {} : { probeOpenCode: options.probeOpenCode }),
   });
 
   return {

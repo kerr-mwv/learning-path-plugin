@@ -29,6 +29,8 @@ import {
   registerArchitect,
 } from "./architect-agent.ts";
 import type { ArchitectRegistration } from "./architect-agent.ts";
+import { createCourseScrapeManager } from "./course-scraper.ts";
+import type { CourseScrapeManager } from "./course-scraper.ts";
 import {
   ARTIFACT_TYPES,
   CHILD_SESSION_KINDS,
@@ -55,6 +57,15 @@ import type {
 import { buildChildSessionBrief } from "./framework.ts";
 import { exportLearningPath } from "./export.ts";
 import { registerNativeBridge } from "./native-bridge.ts";
+import { probeOpenCodeAcp } from "./opencode-acp.ts";
+import type { OpenCodeProbeResult, OpenCodeRunOptions, OpenCodeRunResult } from "./opencode-acp.ts";
+import {
+  PRACTICE_PROBLEM_STATES,
+  createPracticeCorpusStore,
+  parsePracticeTarget,
+  practiceSetTargetError,
+} from "./practice-corpus.ts";
+import type { PracticeProblemState, PracticeTarget } from "./practice-corpus.ts";
 import {
   addChildLink,
   findChatLink,
@@ -76,6 +87,8 @@ import type {
 import {
   EVENT_ARCHITECT_CHANGED,
   EVENT_PATHS_CHANGED,
+  EVENT_PRACTICE_CHANGED,
+  EVENT_SCRAPES_CHANGED,
   EVENT_SETTINGS_CHANGED,
   EVENT_SOURCES_CHANGED,
   EVENT_WORKSPACE_CHANGED,
@@ -86,6 +99,8 @@ import type { ArchitectProgress } from "./topics.ts";
 export {
   EVENT_ARCHITECT_CHANGED,
   EVENT_PATHS_CHANGED,
+  EVENT_PRACTICE_CHANGED,
+  EVENT_SCRAPES_CHANGED,
   EVENT_SETTINGS_CHANGED,
   EVENT_SOURCES_CHANGED,
   EVENT_WORKSPACE_CHANGED,
@@ -223,6 +238,21 @@ function readFolderInput(value: unknown): string | null | undefined {
     }
     throw error;
   }
+}
+
+function readPracticeTargetInput(value: unknown): PracticeTarget {
+  try {
+    return parsePracticeTarget(value);
+  } catch (error) {
+    throw new Error(error instanceof Error ? error.message : String(error));
+  }
+}
+
+function readPracticeProblemState(value: unknown): PracticeProblemState {
+  if (typeof value !== "string" || !(PRACTICE_PROBLEM_STATES as readonly string[]).includes(value)) {
+    throw new Error(`state must be one of: ${PRACTICE_PROBLEM_STATES.join(", ")}.`);
+  }
+  return value as PracticeProblemState;
 }
 
 /** Uploaded source ids a path references, so deletion can remove only orphans. */
@@ -410,12 +440,23 @@ export interface BackendActivationOptions {
   readonly openInFileManager?: (directory: string) => Promise<void>;
   /** Replace the OS application opener behind workspace.openItem. */
   readonly openWithApplicationChooser?: (file: string) => Promise<void>;
+  /** Replace the OpenCode ACP runner behind `opencode_delegate` and `learning_path_opencode_delegate`. */
+  readonly runOpenCodeTask?: (options: OpenCodeRunOptions) => Promise<OpenCodeRunResult>;
+  /** Replace the OpenCode ACP probe behind `opencode.probe`. */
+  readonly probeOpenCode?: (options: {
+    readonly command?: string;
+    readonly cwd?: string;
+    readonly signal?: AbortSignal;
+  }) => Promise<OpenCodeProbeResult>;
 }
 
 export function activate(ctx: PluginBackendContext, options: BackendActivationOptions = {}): void {
   const openInFileManager = options.openInFileManager ?? revealInFileManager;
   const openInApplication = options.openWithApplicationChooser ?? openWithApplicationChooser;
+  const runOpenCodeTask = options.runOpenCodeTask;
+  const probeOpenCode = options.probeOpenCode ?? probeOpenCodeAcp;
   const store: LearningPathStore = openLearningPathStore(ctx.dataDirectory);
+  const practiceCorpus = createPracticeCorpusStore(ctx.dataDirectory);
   const disposers: (() => void)[] = [];
   const watchers = new Map<string, () => void>();
   const notificationKeys = new Map<string, string>();
@@ -428,9 +469,11 @@ export function activate(ctx: PluginBackendContext, options: BackendActivationOp
   };
   const createRequests = new Map<string, string>();
   let architect: ArchitectRegistration | null = null;
-  // A settings model change saved while an Architect conversation was running;
+  let courseScraper: CourseScrapeManager | null = null;
+  // A settings model or tool-set change saved while an Architect conversation was running;
   // applied once no Architect conversation is running.
   let pendingModel: ArchitectModelConfig | null = null;
+  let pendingDefinitionRefresh = false;
   let activeChatId: string | null = null;
   let disposed = false;
 
@@ -442,6 +485,7 @@ export function activate(ctx: PluginBackendContext, options: BackendActivationOp
   const cleanup = (): void => {
     if (disposed) return;
     disposed = true;
+    courseScraper?.dispose();
     for (const timer of progressTimers.values()) clearTimeout(timer);
     progressTimers.clear();
     for (const unsubscribe of watchers.values()) unsubscribe();
@@ -457,8 +501,11 @@ export function activate(ctx: PluginBackendContext, options: BackendActivationOp
   // prober/teacher/practice; the per-turn factory returns [] for unlinked chats.
   const nativeBridge = registerNativeBridge(ctx, {
     store,
+    practiceCorpus,
     onPathChanged: (path, detail) =>
       emit(EVENT_PATHS_CHANGED, { id: path.id, ...detail, updatedAt: path.updatedAt }),
+    onPracticeChanged: (pathId, detail) => emit(EVENT_PRACTICE_CHANGED, { pathId, ...detail }),
+    ...(runOpenCodeTask === undefined ? {} : { runOpenCodeTask }),
   });
   disposers.push(nativeBridge.dispose);
 
@@ -478,6 +525,7 @@ export function activate(ctx: PluginBackendContext, options: BackendActivationOp
 
   const registerModel = (model: ArchitectModelConfig): void => {
     pendingModel = null;
+    pendingDefinitionRefresh = false;
     architect?.unregister();
     architect = null;
     const registration = registerArchitect(ctx, model, {
@@ -485,6 +533,10 @@ export function activate(ctx: PluginBackendContext, options: BackendActivationOp
       activeChatId: () => activeChatId,
       onPathSaved: (path, created) =>
         emit(EVENT_PATHS_CHANGED, { id: path.id, created, updatedAt: path.updatedAt }),
+      onPracticeChanged: (pathId, detail) => emit(EVENT_PRACTICE_CHANGED, { pathId, ...detail }),
+      practiceCorpus,
+      ...(runOpenCodeTask === undefined ? {} : { runOpenCodeTask }),
+      ...(courseScraper === null ? {} : { courseScraper }),
     });
     try {
       const saved = store.architectModel();
@@ -540,14 +592,21 @@ export function activate(ctx: PluginBackendContext, options: BackendActivationOp
   };
 
   const applyPendingModel = (): void => {
-    if (!pendingModel || disposed || ctx.signal.aborted || runningArchitectConversation()) return;
-    const model = pendingModel;
+    if ((!pendingModel && !pendingDefinitionRefresh) || disposed || ctx.signal.aborted || runningArchitectConversation()) {
+      return;
+    }
+    const model = pendingModel ?? (architect?.definition.model as ArchitectModelConfig | undefined);
+    if (!model) {
+      pendingDefinitionRefresh = false;
+      return;
+    }
     try {
       registerModel(model);
       debug("architect.model.applied", { provider: model.provider, id: model.id });
     } catch (error) {
       // Keep the current registration; the next create re-resolves the preference.
       pendingModel = null;
+      pendingDefinitionRefresh = false;
       debug("architect.model.failed", { message: error instanceof Error ? error.message : String(error) });
     }
   };
@@ -582,6 +641,35 @@ export function activate(ctx: PluginBackendContext, options: BackendActivationOp
     };
     watchers.set(id, ctx.agents.subscribe(id, onChange));
   };
+
+  // Durable course ingestion survives definition re-registration. The scrape
+  // supervisor never writes paths itself; it only imports validated sources and
+  // sends an idempotent completion/failure message back to the owning Architect.
+  const scrapeImportEvents = new Set<string>();
+  courseScraper = createCourseScrapeManager({
+    dataDirectory: ctx.dataDirectory,
+    store,
+    settings: () => store.settings(),
+    signal: ctx.signal,
+    ...(runOpenCodeTask === undefined ? {} : { runOpenCodeTask }),
+    onJobChanged: (job) => {
+      emit(EVENT_SCRAPES_CHANGED, { job });
+      if (job.status === "succeeded" && job.importedSources?.length && !scrapeImportEvents.has(job.id)) {
+        scrapeImportEvents.add(job.id);
+        emit(EVENT_SOURCES_CHANGED, { scrapeJobId: job.id, importedSources: job.importedSources.length });
+      }
+    },
+    sendToArchitect: async (chatId, text, requestId) => {
+      if (ctx.signal.aborted || disposed) throw new Error("The Learning Path plugin is shutting down.");
+      watch(chatId);
+      const conversation = await ctx.agents.send(chatId, text, { requestId, purpose: "background" });
+      emit(EVENT_ARCHITECT_CHANGED, {
+        id: conversation.id,
+        kind: "sent",
+        status: conversation.status,
+      });
+    },
+  });
 
   const assertModelAvailable = (catalog: ModelCatalogResponse, choice: ArchitectModelConfig): void => {
     const entry = catalog.models.find(
@@ -690,8 +778,28 @@ export function activate(ctx: PluginBackendContext, options: BackendActivationOp
 
   handle("settings.get", () => ({ settings: store.settings() }));
 
+  handle("opencode.probe", async (input) => {
+    if (ctx.signal.aborted) throw new Error("The Learning Path plugin is shutting down.");
+    const value = input === undefined || input === null ? {} : object(input, "opencode.probe");
+    const savedAcp = store.settings().opencodeAcp;
+    const command =
+      typeof value.command === "string" && value.command.trim().length > 0
+        ? value.command.trim()
+        : savedAcp?.command;
+    const cwd =
+      typeof value.cwd === "string" && value.cwd.trim().length > 0
+        ? value.cwd.trim()
+        : savedAcp?.cwd;
+    return probeOpenCode({
+      ...(command === undefined ? {} : { command }),
+      ...(cwd === undefined ? {} : { cwd }),
+      signal: ctx.signal,
+    });
+  });
+
   handle("settings.save", async (input) => {
     if (ctx.signal.aborted) throw new Error("The Learning Path plugin is shutting down.");
+    const previousAcp = store.settings().opencodeAcp;
     // Validate the whole record before anything is written.
     const requested = parsePluginSettings(input);
     const preference = preferenceModel(requested.architect);
@@ -702,14 +810,28 @@ export function activate(ctx: PluginBackendContext, options: BackendActivationOp
     }
     const saved = store.saveSettings(requested);
     nativeBridge.refreshGraphInstructions();
+    nativeBridge.refreshOpencodeInstructions();
+    const acpChanged = JSON.stringify(previousAcp ?? null) !== JSON.stringify(saved.opencodeAcp ?? null);
     const override = preferenceModel(saved.architect);
     if (override) {
       const modelPending = applySettingsModel(override);
+      if (!modelPending && acpChanged && architect && !runningArchitectConversation()) {
+        registerModel(architect.definition.model as ArchitectModelConfig);
+      } else if (acpChanged && architect && runningArchitectConversation()) {
+        pendingDefinitionRefresh = true;
+      }
       emit(EVENT_SETTINGS_CHANGED, { settings: saved, modelPending });
       return { settings: saved, modelPending };
     }
     // Following the host slot: the next conversation re-resolves the model.
     pendingModel = null;
+    if (acpChanged && architect) {
+      if (runningArchitectConversation()) {
+        pendingDefinitionRefresh = true;
+      } else {
+        registerModel(architect.definition.model as ArchitectModelConfig);
+      }
+    }
     emit(EVENT_SETTINGS_CHANGED, { settings: saved, modelPending: false });
     return { settings: saved, modelPending: false };
   });
@@ -899,6 +1021,7 @@ export function activate(ctx: PluginBackendContext, options: BackendActivationOp
         removedSources: [] as string[],
         retainedSources: [] as string[],
         preservedChats: 0,
+        practiceCorpusDeleted: false,
         knowledgeGraphRecordsChanged: 0,
       };
     }
@@ -910,6 +1033,7 @@ export function activate(ctx: PluginBackendContext, options: BackendActivationOp
         .flatMap((node) => node.childSessions.map((link) => link.chatId)),
     );
     const deleted = store.deletePath(pathId);
+    const practiceCorpusDeleted = deleted ? practiceCorpus.deleteForPath(pathId) : false;
 
     const stillReferenced = new Set(store.paths().flatMap(sourceIdsForPath));
     const removedSources: string[] = [];
@@ -930,6 +1054,7 @@ export function activate(ctx: PluginBackendContext, options: BackendActivationOp
       removedSources,
       retainedSources,
       preservedChats: chatIds.size,
+      practiceCorpusDeleted,
       knowledgeGraphRecordsChanged: 0,
     };
   });
@@ -1151,6 +1276,85 @@ export function activate(ctx: PluginBackendContext, options: BackendActivationOp
     return { file };
   });
 
+  // ---- Structured practice corpus -------------------------------------------
+
+  const practiceSetView = (path: LearningPath, set: ReturnType<typeof practiceCorpus.list>[number]) => ({
+    ...set,
+    unmapped: practiceSetTargetError(path, set.kind, set.target) !== null,
+  });
+
+  handle("practice.list", (input) => {
+    const pathId = readText(object(input, "practice.list").pathId, "pathId", { max: 128 });
+    const path = store.path(pathId);
+    if (!path) throw new Error(`Unknown path: ${pathId}`);
+    return { sets: practiceCorpus.list(pathId).map((set) => practiceSetView(path, set)) };
+  });
+
+  handle("practice.worksheet", (input) => {
+    const value = object(input, "practice.worksheet");
+    const pathId = readText(value.pathId, "pathId", { max: 128 });
+    const setId = readText(value.setId, "setId", { max: 200 });
+    const path = store.path(pathId);
+    if (!path) throw new Error(`Unknown path: ${pathId}`);
+    const worksheet = practiceCorpus.worksheet(pathId, setId);
+    return {
+      worksheet: {
+        ...worksheet,
+        set: practiceSetView(path, worksheet.set),
+      },
+    };
+  });
+
+  handle("practice.readProblem", (input) => {
+    const value = object(input, "practice.readProblem");
+    const pathId = readText(value.pathId, "pathId", { max: 128 });
+    const setId = readText(value.setId, "setId", { max: 200 });
+    const problemId = readText(value.problemId, "problemId", { max: 200 });
+    if (!store.path(pathId)) throw new Error(`Unknown path: ${pathId}`);
+    return {
+      problem: practiceCorpus.readProblem({
+        pathId,
+        setId,
+        problemId,
+        includeSolution: value.includeSolution === true,
+      }),
+    };
+  });
+
+  handle("practice.updateProblem", (input) => {
+    if (ctx.signal.aborted) throw new Error("The Learning Path plugin is shutting down.");
+    const value = object(input, "practice.updateProblem");
+    const pathId = readText(value.pathId, "pathId", { max: 128 });
+    const setId = readText(value.setId, "setId", { max: 200 });
+    const problemId = readText(value.problemId, "problemId", { max: 200 });
+    if (!store.path(pathId)) throw new Error(`Unknown path: ${pathId}`);
+    const state = readPracticeProblemState(value.state);
+    const note = value.note === undefined ? undefined : readText(value.note, "note", { max: 1_000, trim: true });
+    const result = practiceCorpus.updateProblemState({
+      pathId,
+      setId,
+      problemId,
+      state,
+      actor: { type: "learner" },
+      ...(note === undefined ? {} : { note }),
+    });
+    if (result.changed) emit(EVENT_PRACTICE_CHANGED, { pathId, setId, problemId, state });
+    return { changed: result.changed, problem: practiceCorpus.readProblem({ pathId, setId, problemId }) };
+  });
+
+  handle("practice.openAsset", async (input) => {
+    if (ctx.signal.aborted) throw new Error("The Learning Path plugin is shutting down.");
+    const value = object(input, "practice.openAsset");
+    const pathId = readText(value.pathId, "pathId", { max: 128 });
+    const setId = readText(value.setId, "setId", { max: 200 });
+    const problemId = readText(value.problemId, "problemId", { max: 200 });
+    const assetPath = readText(value.assetPath, "assetPath", { max: 300 });
+    if (!store.path(pathId)) throw new Error(`Unknown path: ${pathId}`);
+    const file = practiceCorpus.assetFile({ pathId, setId, problemId, assetPath });
+    await openInApplication(file);
+    return { file };
+  });
+
   // ---- Child sessions -----------------------------------------------------
 
   /** Build the opening prompt and title before a native chat is created. */
@@ -1164,12 +1368,52 @@ export function activate(ctx: PluginBackendContext, options: BackendActivationOp
     if (!path) throw new Error(`Unknown path: ${pathId}`);
     const node = findNodeById(path, nodeId);
     if (!node) throw new Error(`Unknown node: ${nodeId}`);
+    let practiceFocus = null;
+    if (value.practiceFocus !== undefined) {
+      if (kind !== "practice") {
+        throw new Error("A structured practice focus can only launch a practice session.");
+      }
+      const focusInput = object(value.practiceFocus, "practiceFocus");
+      const setId = readText(focusInput.setId, "practiceFocus.setId", { max: 200 });
+      const problemId = focusInput.problemId === undefined
+        ? undefined
+        : readText(focusInput.problemId, "practiceFocus.problemId", { max: 200 });
+      const corpus = practiceCorpus.get(pathId);
+      const set = corpus?.sets.find((candidate) => candidate.id === setId);
+      if (!set) throw new Error(`Unknown practice set: ${setId}`);
+      const targetProblem = practiceSetTargetError(path, set.kind, set.target);
+      if (targetProblem) throw new Error(`Practice set "${set.title}" is not validly mapped: ${targetProblem}`);
+      const accessible = set.target.scope === "node"
+        ? set.target.nodeId === nodeId
+        : set.target.checkpointNodeId === nodeId;
+      if (!accessible) {
+        throw new Error(`Practice set "${set.title}" is not mapped to node "${node.title}".`);
+      }
+      const problem = problemId === undefined
+        ? undefined
+        : set.problems.find((candidate) => candidate.id === problemId);
+      if (problemId !== undefined && !problem) {
+        throw new Error(`Unknown practice problem "${problemId}" in set "${set.title}".`);
+      }
+      practiceFocus = {
+        setId: set.id,
+        setTitle: set.title,
+        setKind: set.kind,
+        problemCount: set.problems.length,
+        ...(problem === undefined ? {} : {
+          problemId: problem.id,
+          problemLabel: problem.label,
+          problemState: problem.state,
+        }),
+      };
+    }
     // This prompt is staged as a visible user message. Never read/pass graph
     // propositions here: private graph context is delivered by get_brief only.
     const brief = buildChildSessionBrief({
       path,
       nodeId,
       kind,
+      practiceFocus,
       settings: store.settings(),
       workspace: store.workspace(pathId),
     });
@@ -1337,6 +1581,23 @@ export function activate(ctx: PluginBackendContext, options: BackendActivationOp
     return { sessions: [...seen.values()] };
   });
 
+  handle("scrapes.list", (input) => {
+    const value = input === undefined ? {} : object(input, "scrapes.list");
+    const rawChatId = value.architectChatId;
+    const architectChatId = rawChatId === undefined ? undefined : readText(rawChatId, "architectChatId", { max: 128 });
+    if (!courseScraper) throw new Error("Course scrape manager is not active.");
+    return { scrapes: courseScraper.list(architectChatId) };
+  });
+
+  handle("scrapes.cancel", (input) => {
+    if (ctx.signal.aborted) throw new Error("The Learning Path plugin is shutting down.");
+    const value = object(input, "scrapes.cancel");
+    const id = readText(value.id, "id", { max: 200 });
+    if (value.requestId !== undefined) readRequestId(value.requestId);
+    if (!courseScraper) throw new Error("Course scrape manager is not active.");
+    return { job: courseScraper.cancel(id) };
+  });
+
   handle("architect.create", async (input) => {
     if (ctx.signal.aborted) throw new Error("The Learning Path plugin is shutting down.");
     const value = input === undefined ? {} : object(input, "architect.create");
@@ -1380,6 +1641,10 @@ export function activate(ctx: PluginBackendContext, options: BackendActivationOp
   handle("architect.get", (input) => {
     const id = readText(object(input, "architect.get").id, "id", { max: 128 });
     const conversation = ctx.agents.get(id);
+    // The host tool-calling protocol does not pass conversation identity to a
+    // tool. The pane has exactly one open conversation, so opening/refreshing it
+    // is the closest available association for start_course_scrape/path writes.
+    activeChatId = id;
     watch(id);
     return { conversation };
   });

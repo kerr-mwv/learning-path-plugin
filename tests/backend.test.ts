@@ -430,6 +430,51 @@ test("refinement reads ids back, preserves learner state and path preferences", 
   assert.equal(truncated.isError, true);
   assert.ok(truncated.details.error.includes(second.id), "the rejection names the missing node id");
   assert.match(truncated.details.error, /get_learning_path/);
+
+  const unknownRemoval = await h.runTool<ToolResult>("save_learning_path", {
+    id: stored.id, title: after.title, goal: after.goal, sourceSpine: after.sourceSpine,
+    removeNodeIds: ["node-does-not-exist"],
+    modules: after.modules,
+  });
+  assert.equal(unknownRemoval.isError, true);
+  assert.match(unknownRemoval.details.error, /unknown node id/);
+
+  const removed = await h.runTool<ToolResult>("save_learning_path", {
+    id: stored.id, title: after.title, goal: after.goal, sourceSpine: after.sourceSpine,
+    removeNodeIds: [second.id],
+    modules: [{ ...after.modules[0], nodes: after.modules[0].nodes.filter((node: any) => node.id !== second.id) }],
+  });
+  assert.equal(removed.isError, undefined, removed.details?.error);
+  const withoutSecond = (await h.call<{ path: any }>("paths.get", { id: stored.id })).path;
+  assert.deepEqual(
+    withoutSecond.modules[0].nodes.map((node: any) => node.id),
+    [first.id, after.modules[0].nodes[2].id],
+    "explicit removal deletes the node from the roadmap",
+  );
+  assert.deepEqual(
+    withoutSecond.modules[0].nodes[1].interleavesNodeIds,
+    [first.id],
+    "references to the explicitly removed node are cleaned automatically",
+  );
+});
+
+test("explicit module removal deletes only that module and preserves the remaining roadmap", async (t) => {
+  const h = host(t);
+  await createConversation(h);
+  const draft = rawPath();
+  await h.runTool<ToolResult>("save_learning_path", draft);
+  const removed = await h.runTool<ToolResult>("save_learning_path", {
+    ...draft,
+    removeModuleIds: ["module-synthesis"],
+    modules: [draft.modules[0]],
+  });
+  assert.equal(removed.isError, undefined, removed.details?.error);
+  const stored = (await h.call<{ path: any }>("paths.get", { id: draft.id })).path;
+  assert.deepEqual(stored.modules.map((module: any) => module.id), ["module-structure"]);
+  assert.deepEqual(
+    stored.modules[0].nodes.map((node: any) => node.id),
+    ["n-holistic", "n-concept", "n-skill"],
+  );
 });
 
 test("switching the shared Architect model is refused while a conversation is running", async (t) => {

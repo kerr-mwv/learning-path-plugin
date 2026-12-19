@@ -4,3 +4,4 @@ examples/*/dist/
 # LearnHarness plugin SDK: obtained separately, never committed.
 .sdk/
 learnharness-plugins-*/
+.serena/

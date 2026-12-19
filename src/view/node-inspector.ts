@@ -57,6 +57,10 @@ export interface NodeInspectorOptions {
   chatStatus?: ReadonlyMap<string, SessionStatus>;
   /** Follow an interleaved prior-node link. */
   selectNode(nodeId: string): void;
+  /** Follow a link inside the inspector (records history for Back navigation). */
+  followNode?(nodeId: string): void;
+  /** Return to the previous node when navigating via inspector links. */
+  goBack?(): void;
   /** Persist one manual inspector edit through the plugin backend. */
   updateNode(change: NodeInspectorChange): void | Promise<void>;
   /** Resolve/unresolve one ledger entry or edit its reflection note. */
@@ -67,8 +71,13 @@ export interface NodeInspectorOptions {
   discussPivot(pivot: PivotSuggestion, node: PathNode): void | Promise<void>;
 }
 
+export interface NodeInspectorUiState {
+  readonly previousNode?: { readonly id: string; readonly title: string } | null;
+  readonly startingKind?: ChildSessionKind | null;
+}
+
 export interface NodeInspector {
-  render(path: LearningPath | null, node: PathNode | null): void;
+  render(path: LearningPath | null, node: PathNode | null, state?: NodeInspectorUiState): void;
   dispose(): void;
 }
 
@@ -82,6 +91,15 @@ function element<K extends keyof HTMLElementTagNameMap>(
   if (className) node.className = className;
   if (text !== undefined) node.textContent = text;
   return node;
+}
+
+function findModuleForNode(path: LearningPath, nodeId: string): { title: string; goal?: string } | null {
+  for (const module of path.modules) {
+    if (module.nodes.some((candidate) => candidate.id === nodeId)) {
+      return { title: module.title, goal: module.goal };
+    }
+  }
+  return null;
 }
 
 function findNode(path: LearningPath, nodeId: string): PathNode | null {
@@ -116,7 +134,7 @@ export function createNodeInspector(
   });
   const errorLedger = createErrorLedger(ctx, errorContainer, signal, {
     update: options.updateError,
-    selectNode: options.selectNode,
+    selectNode: (nodeId) => (options.followNode ?? options.selectNode)(nodeId),
   });
   let handles: PluginWidgetHandle<unknown>[] = [];
   let disposed = false;
@@ -137,7 +155,12 @@ export function createNodeInspector(
     parent: HTMLElement,
     label: string,
     onClick: () => void,
-    extra: { variant?: "default" | "link" | "outline" | "ghost" | "secondary"; size?: "xs" | "sm" } = {},
+    extra: {
+      variant?: "default" | "link" | "outline" | "ghost" | "secondary";
+      size?: "xs" | "sm";
+      disabled?: boolean;
+      title?: string;
+    } = {},
   ): void => {
     const host = element(document, "span", "lp-button-host");
     parent.append(host);
@@ -148,6 +171,8 @@ export function createNodeInspector(
           label,
           variant: extra.variant ?? "outline",
           size: extra.size ?? "xs",
+          ...(extra.disabled === undefined ? {} : { disabled: extra.disabled }),
+          ...(extra.title === undefined ? {} : { title: extra.title }),
           onClick: () => {
             if (!signal.aborted && !disposed) onClick();
           },
@@ -175,10 +200,30 @@ export function createNodeInspector(
     return wrapper;
   };
 
-  const renderSelected = (path: LearningPath, node: PathNode): void => {
+  const renderSelected = (
+    path: LearningPath,
+    node: PathNode,
+    state: NodeInspectorUiState = {},
+  ): void => {
     root.dataset.nodeId = node.id;
 
     const header = element(document, "header", "lp-inspector-header");
+    if (state.previousNode && options.goBack) {
+      const backRow = element(document, "div", "lp-inspector-back");
+      button(
+        backRow,
+        `← Back to ${state.previousNode.title}`,
+        () => options.goBack?.(),
+        { variant: "link", size: "xs" },
+      );
+      header.append(backRow);
+    }
+    const parentModule = findModuleForNode(path, node.id);
+    if (parentModule) {
+      const eyebrow = element(document, "p", "lp-inspector-module", parentModule.title);
+      if (parentModule.goal) eyebrow.title = parentModule.goal;
+      header.append(eyebrow);
+    }
     const titleRow = element(document, "div", "lp-inspector-title-row");
     titleRow.append(element(document, "h2", "lp-pane-title", node.title));
     const badges = element(document, "div", "lp-badge-row");
@@ -223,7 +268,7 @@ export function createNodeInspector(
         const item = element(document, "li");
         const prior = findNode(path, nodeId);
         if (prior) {
-          button(item, prior.title, () => options.selectNode(nodeId), { variant: "link" });
+          button(item, prior.title, () => (options.followNode ?? options.selectNode)(nodeId), { variant: "link" });
         } else {
           item.append(element(document, "span", "lp-muted", `Missing node ${nodeId}`));
         }
@@ -312,15 +357,26 @@ export function createNodeInspector(
 
     const chats = section("Child chats");
     const chatActions = element(document, "div", "lp-chat-actions");
-    button(chatActions, "Start Teaching Chat", () => {
-      void options.startSession("teaching");
-    }, { variant: "default", size: "sm" });
-    button(chatActions, "Start Practice Chat", () => {
-      void options.startSession("practice");
-    }, { variant: "outline", size: "sm" });
+    const starting = state.startingKind ?? null;
+    button(
+      chatActions,
+      starting === "teaching" ? "Starting Teaching…" : "Start Teaching Chat",
+      () => {
+        void options.startSession("teaching");
+      },
+      { variant: "default", size: "sm", disabled: starting !== null },
+    );
+    button(
+      chatActions,
+      starting === "practice" ? "Starting Practice…" : "Start Practice Chat",
+      () => {
+        void options.startSession("practice");
+      },
+      { variant: "outline", size: "sm", disabled: starting !== null },
+    );
     button(chatActions, "Link Existing Session…", () => {
       void options.linkExistingSession();
-    }, { variant: "ghost", size: "sm" });
+    }, { variant: "ghost", size: "sm", disabled: starting !== null });
     chats.append(chatActions);
 
     if (node.childSessions.length === 0) {
@@ -342,65 +398,38 @@ export function createNodeInspector(
           "li",
           exists ? "lp-chat-row" : "lp-chat-row lp-chat-missing",
         );
-        const label = element(
-          document,
-          "span",
-          "lp-chat-label",
-          `${chat.kind === "teaching" ? "Teaching" : "Practice"} — ${chat.label}`,
+        const info = element(document, "span", "lp-chat-info");
+        info.append(
+          element(
+            document,
+            "span",
+            "lp-chat-label",
+            `${chat.kind === "teaching" ? "Teaching" : "Practice"} — ${chat.label}`,
+          ),
         );
-        item.append(label);
         if (!exists) {
-          item.append(element(document, "span", "lp-missing-note", "Missing native chat"));
+          info.append(element(document, "span", "lp-missing-note", "Missing native chat"));
         }
+        item.append(info);
         const rowActions = element(document, "span", "lp-chat-row-actions");
         item.append(rowActions);
-        const menuHost = element(document, "span", "lp-button-host");
-        rowActions.append(menuHost);
-        const menuLabel = `Session actions for ${chat.label}`;
-        handles.push(
-          ctx.ui.mountButton(
-            menuHost,
-            {
-              label: "Actions",
-              variant: "ghost",
-              size: "xs",
-              title: menuLabel,
-              onClick: () => {
-                if (signal.aborted || disposed) return;
-                handles.push(
-                  ctx.ui.openMenu(
-                    menuHost,
-                    {
-                      label: menuLabel,
-                      preferredSide: "down",
-                      items: [
-                        ...(exists
-                          ? [
-                              {
-                                key: "open",
-                                label: "Open chat",
-                                onSelect: () => {
-                                  if (!signal.aborted && !disposed) options.openSession(chat.chatId);
-                                },
-                              },
-                            ]
-                          : []),
-                        {
-                          key: "unlink",
-                          label: "Unlink chat",
-                          onSelect: () => {
-                            if (!signal.aborted && !disposed) void options.unlinkSession(chat.chatId);
-                          },
-                        },
-                      ],
-                    },
-                    { signal },
-                  ),
-                );
-              },
+        if (exists) {
+          button(
+            rowActions,
+            "Open chat",
+            () => {
+              options.openSession(chat.chatId);
             },
-            { signal },
-          ),
+            { variant: "outline", size: "xs", title: `Open ${chat.label}` },
+          );
+        }
+        button(
+          rowActions,
+          "Unlink",
+          () => {
+            void options.unlinkSession(chat.chatId);
+          },
+          { variant: "ghost", size: "xs", title: `Unlink ${chat.label} from this node` },
         );
         list.append(item);
       }
@@ -410,7 +439,7 @@ export function createNodeInspector(
   };
 
   return {
-    render(path, node) {
+    render(path, node, state) {
       if (disposed || signal.aborted) return;
       clear();
       root.removeAttribute("data-node-id");
@@ -420,7 +449,7 @@ export function createNodeInspector(
         errorLedger.render(null, null);
         return;
       }
-      renderSelected(path, node);
+      renderSelected(path, node, state);
     },
     dispose() {
       if (disposed) return;

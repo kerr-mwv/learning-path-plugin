@@ -13,7 +13,7 @@ import {
 } from "../src/session-navigation.ts";
 import { mountPathHub } from "../src/view/path-hub.ts";
 import { makePath } from "./fixtures.ts";
-import { createViewFixture, selectRoadmapCard } from "./view-host.ts";
+import { createViewFixture, openFirstPath, selectRoadmapCard } from "./view-host.ts";
 import type { ViewFixture } from "./view-host.ts";
 
 function fakeHost(fixture: ViewFixture): NativeSessionHost & {
@@ -48,6 +48,7 @@ async function mounted(fixture: ViewFixture, host?: NativeSessionHost): Promise<
   });
   await fixture.flush();
   await fixture.flush();
+  if (fixture.paths.size > 0) await openFirstPath(fixture);
   return fixture.root;
 }
 
@@ -104,13 +105,13 @@ test("a deleted native chat is marked missing and can be unlinked without touchi
     await fixture.flush();
 
     assert.match(inspector(fixture).textContent ?? "", /Missing native chat/);
+    assert.equal(
+      fixture.all("mountButton").some((record) => record.props.label === "Open chat"),
+      false,
+      "missing native chats do not offer Open chat",
+    );
 
-    await button(fixture, "Actions").props.onClick();
-    const menu = fixture.find("openMenu");
-    assert.equal(menu.props.label, "Session actions for First teaching chat");
-    const unlink = menu.props.items.find((item: { key: string }) => item.key === "unlink");
-    assert.ok(unlink);
-    await unlink.onSelect();
+    await button(fixture, "Unlink").props.onClick();
     await fixture.flush();
     await fixture.flush();
 

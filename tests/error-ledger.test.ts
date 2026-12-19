@@ -125,16 +125,40 @@ test("error ledger groups by root cause and reports resolve and note changes", a
     await buttonFor(fixture, "Clear note", "err-noted").props.onClick();
     assert.deepEqual(updates.at(-1), { errorId: "err-noted", change: { notes: null } });
 
+    // Reflection editors start collapsed so cards stay compact, and expand on demand.
+    assert.equal(
+      fixture.root.querySelector('textarea[aria-label="Reflection note for Drops a sign while expanding."]'),
+      null,
+      "reflection editor stays collapsed until Add note is clicked",
+    );
+    await buttonFor(fixture, "Add note", "err-skill").props.onClick();
+    await fixture.flush();
+
     const textarea = fixture.root.querySelector<HTMLTextAreaElement>(
       'textarea[aria-label="Reflection note for Drops a sign while expanding."]',
     )!;
-    assert.ok(textarea, "each entry has its own reflection editor");
+    assert.ok(textarea, "clicking Add note opens the entry's reflection editor");
     textarea.value = "Re-read the expansion before multiplying.";
     await buttonFor(fixture, "Save note", "err-skill").props.onClick();
     assert.deepEqual(updates.at(-1), {
       errorId: "err-skill",
       change: { notes: "Re-read the expansion before multiplying." },
     });
+
+    // Edit note + Cancel closes the editor without writing.
+    await buttonFor(fixture, "Edit note", "err-noted").props.onClick();
+    await fixture.flush();
+    assert.ok(
+      fixture.root.querySelector('textarea[aria-label="Reflection note for Treats notation as the mechanism."]'),
+    );
+    const updateCountBeforeCancel = updates.length;
+    await buttonFor(fixture, "Cancel", "err-noted").props.onClick();
+    await fixture.flush();
+    assert.equal(updates.length, updateCountBeforeCancel);
+    assert.equal(
+      fixture.root.querySelector('textarea[aria-label="Reflection note for Treats notation as the mechanism."]'),
+      null,
+    );
 
     const sourceLink = fixture.findLast(
       "mountButton",

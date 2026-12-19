@@ -12,8 +12,9 @@ import { mountPathHub } from "../src/view/path-hub.ts";
 import { effectiveArtifact } from "../src/view/node-inspector.ts";
 import { ARTIFACT_CATALOG } from "../src/domain.ts";
 import type { LearningPath } from "../src/domain.ts";
+import type { CourseScrapeJobView } from "../src/topics.ts";
 import { makePath } from "./fixtures.ts";
-import { createViewFixture, fire, makeConversation, roadmapCard, selectRoadmapCard, setSelect } from "./view-host.ts";
+import { createViewFixture, fire, makeConversation, openFirstPath, roadmapCard, selectRoadmapCard, setSelect } from "./view-host.ts";
 import type { MountRecord, ViewFixture } from "./view-host.ts";
 
 function assistant(text: string): PluginAgentSnapshot["messages"][number] {
@@ -35,30 +36,17 @@ function liveButtons(fixture: ViewFixture): MountRecord[] {
   return fixture.all("mountButton");
 }
 
-/** A pointer event carrying the fields the bar's drag handler reads; the
- * test double's generic Event carries none of them by default. */
-function pointerEvent(
-  document: Document,
-  type: string,
-  fields: { pointerId?: number; clientX?: number; clientY?: number; button?: number } = {},
-): Event {
-  const event = document.createEvent("Event");
-  event.initEvent(type, true, true);
-  for (const [key, value] of Object.entries(fields)) {
-    Object.defineProperty(event, key, { configurable: true, value });
-  }
-  return event;
-}
-
-async function mounted(fixture: ViewFixture): Promise<HTMLElement> {
+async function mounted(fixture: ViewFixture, openPath = true): Promise<HTMLElement> {
   const container = fixture.root;
   fixture.context.signal.addEventListener("abort", () => container.replaceChildren());
   mountPathHub(fixture.context, container, fixture.context.signal);
   await fixture.flush();
+  await fixture.flush();
+  if (openPath && fixture.paths.size > 0) await openFirstPath(fixture);
   return container;
 }
 
-test("Path Hub mounts every surface and disposes widgets, roadmap cards and listeners on unmount", async () => {
+test("Path Hub mounts the course screens and disposes widgets, roadmap rows and listeners on unmount", async () => {
   const path = makePath();
   const fixture = createViewFixture({
     paths: [path],
@@ -67,27 +55,26 @@ test("Path Hub mounts every surface and disposes widgets, roadmap cards and list
   try {
     const container = await mounted(fixture);
 
-    assert.equal(fixture.all("mountTree").length, 0, "the host tree widget is gone from the Path Hub");
-    assert.equal(
-      container.querySelector<HTMLElement>(".lp-path-pane .lp-pane-title")!.textContent,
-      "Path roadmap",
-      "the roadmap is the path pane's lens, not a tree",
+    assert.equal(fixture.all("mountTree").length, 0, "the host tree widget is not used for the roadmap");
+    assert.equal(fixture.root.querySelector<HTMLElement>(".lp-roadmap-screen")!.hidden, false, "a library course opens its roadmap");
+    assert.match(
+      container.querySelector<HTMLElement>(".lp-roadmap-screen .lp-course-page-title")!.textContent ?? "",
+      /Linear algebra from canon roadmap/,
     );
-    const lanes = container.querySelectorAll<HTMLElement>(".lp-lane");
-    assert.equal(lanes.length, 2, "makePath()'s two modules are lanes");
+    assert.equal(container.querySelectorAll(".lp-course-main > .lp-unit-card").length, 2, "makePath()'s two modules are units");
     const cards = container.querySelectorAll<HTMLElement>(".lp-roadmap-card");
-    assert.equal(cards.length, 6, "every node is a card");
+    assert.equal(cards.length, 6, "every node is a Learn row");
     assert.ok(
       [...cards].every((card) => card.tagName === "BUTTON" && card.getAttribute("type") === "button"),
-      "cards are real, keyboard-focusable buttons",
+      "rows are real, keyboard-focusable buttons",
     );
     assert.equal(fixture.all("mountStandardComposer").length, 1);
     assert.equal(fixture.all("mountMarkdown").length, 1, "the stored Architect turn is rendered as Markdown");
     assert.ok(liveButtons(fixture).some((button) => button.props.label === "Create a Path"));
-    assert.ok(liveButtons(fixture).some((button) => button.props.label === "Refine Path"));
+    assert.ok(liveButtons(fixture).some((button) => button.props.label === "Refine"));
     assert.ok(liveButtons(fixture).some((button) => button.props.label === "Upload PDF or text"));
-    assert.ok(fixture.all("mountBadge").length >= 12, "node type and progression badges mount inside the cards");
-    assert.match(container.textContent ?? "", /1 of 6 nodes consolidated/);
+    assert.ok(fixture.all("mountBadge").length >= 12, "node type and progression badges mount inside the rows");
+    assert.match(container.querySelector(".lp-roadmap-screen")!.textContent ?? "", /6 roadmap nodes · 1 consolidated · 2 in progress/);
 
     const callsBefore = fixture.calls.length;
     fixture.controller.abort();
@@ -97,7 +84,7 @@ test("Path Hub mounts every surface and disposes widgets, roadmap cards and list
     assert.ok(fixture.records.length > 0);
     assert.ok(
       fixture.records.every((record) => record.disposed >= 1),
-      "every ctx.ui handle, including card badges, is disposed exactly through its signal",
+      "every ctx.ui handle, including row badges, is disposed exactly through its signal",
     );
 
     fixture.emit("paths-changed", { id: path.id });
@@ -109,7 +96,7 @@ test("Path Hub mounts every surface and disposes widgets, roadmap cards and list
   }
 });
 
-test("roadmap renders module lanes and node cards with badges and preserves selection across updates", async () => {
+test("lesson navigation survives roadmap refreshes and linked chats open directly", async () => {
   const path = makePath();
   const fixture = createViewFixture({
     paths: [path],
@@ -117,39 +104,16 @@ test("roadmap renders module lanes and node cards with badges and preserves sele
   });
   try {
     await mounted(fixture);
-    const lanes = [...fixture.root.querySelectorAll<HTMLElement>(".lp-lane")];
     assert.deepEqual(
-      lanes.map((lane) => lane.querySelector(".lp-lane-title")?.textContent),
-      ["Structure first", "Synthesis"],
-    );
-    assert.match(lanes[0]!.textContent ?? "", /1\/3 consolidated/);
-    assert.match(lanes[1]!.textContent ?? "", /0\/3 consolidated/);
-    assert.deepEqual(
-      [...fixture.root.querySelectorAll<HTMLElement>(".lp-roadmap-card")].map(
-        (card) => card.dataset.nodeId,
-      ),
+      [...fixture.root.querySelectorAll<HTMLElement>(".lp-roadmap-card")].map((card) => card.dataset.nodeId),
       ["n-holistic", "n-concept", "n-skill", "n-contrast", "n-checkpoint", "n-bridge"],
-    );
-    assert.match(
-      roadmapCard(fixture.root, "n-concept").textContent ?? "",
-      /1 teaching/,
-      "child chats are counted on the card where they are linked",
-    );
-    assert.deepEqual(
-      fixture
-        .all("mountBadge")
-        // Card badges mount into `lp-badge-row` hosts; overview and inspector
-        // badges use `lp-badge-host`, so this scopes the assertion.
-        .filter((badge) => badge.container.closest(".lp-roadmap-card") !== null)
-        .slice(0, 6)
-        .map((badge) => badge.props.text),
-      ["Holistic", "Consolidated", "Concept", "In progress", "Skill", "Unstarted"],
     );
 
     const initialArchitectCalls = fixture.calls.filter((call) => call.name.startsWith("architect")).length;
-    const conceptCard = selectRoadmapCard(fixture.root, "n-concept");
+    selectRoadmapCard(fixture.root, "n-concept");
     await fixture.flush();
     const inspector = fixture.root.querySelector<HTMLElement>(".lp-inspector")!;
+    assert.equal(fixture.root.querySelector<HTMLElement>(".lp-lesson-screen")!.hidden, false, "the lesson replaces the roadmap");
     assert.equal(inspector.dataset.nodeId, "n-concept");
     assert.match(inspector.textContent ?? "", /Understand n-concept from first principles\./);
     assert.match(inspector.textContent ?? "", /OSTEP — chapter 26, section 27\.1, pages 301-320/);
@@ -161,49 +125,36 @@ test("roadmap renders module lanes and node cards with badges and preserves sele
       "micro_code",
     );
 
-    assert.equal(
-      roadmapCard(fixture.root, "n-concept").getAttribute("aria-pressed"),
-      "true",
-      "the selected card is marked",
-    );
-    assert.match(roadmapCard(fixture.root, "n-concept").className, /lp-roadmap-card-selected/);
-    assert.equal(
-      roadmapCard(fixture.root, "n-concept"),
-      conceptCard,
-      "selection repaints in place, so keyboard focus stays on the card",
-    );
-
     const interleaved = liveButtons(fixture).find((button) => button.props.label === "Node n-holistic");
     assert.ok(interleaved, "interleaved prior nodes are followable links");
     await interleaved.props.onClick();
+    await fixture.flush();
     assert.equal(fixture.root.querySelector<HTMLElement>(".lp-inspector")!.dataset.nodeId, "n-holistic");
-    assert.equal(roadmapCard(fixture.root, "n-holistic").getAttribute("aria-pressed"), "true");
-    assert.equal(roadmapCard(fixture.root, "n-concept").getAttribute("aria-pressed"), "false");
 
-    // A path refresh rebuilds the cards; the selection belongs to the hub, not
-    // to the DOM, so it survives the re-render with the inspector intact.
+    // A path refresh rebuilds hidden roadmap rows; the selection belongs to the
+    // hub, not the DOM, so the focused lesson remains intact.
     fixture.emit("paths-changed", { id: path.id });
     await fixture.flush();
-    assert.equal(
-      roadmapCard(fixture.root, "n-holistic").getAttribute("aria-pressed"),
-      "true",
-      "selection survives a roadmap re-render",
-    );
+    await fixture.flush();
     assert.equal(
       fixture.root.querySelector<HTMLElement>(".lp-inspector")!.dataset.nodeId,
       "n-holistic",
-      "re-rendering the roadmap never clears the inspector selection",
+      "refreshing the path never clears the focused lesson",
     );
 
-    // Child chats stay openable from the inspector that the card selected into.
+    const breadcrumb = [...fixture.root.querySelectorAll<HTMLElement>(".lp-lesson-screen .lp-breadcrumb-button")][0]!;
+    fire(breadcrumb, "click");
+    await fixture.flush();
+    assert.equal(fixture.root.querySelector<HTMLElement>(".lp-roadmap-screen")!.hidden, false, "the breadcrumb returns to the course roadmap");
+    assert.equal(roadmapCard(fixture.root, "n-holistic").getAttribute("aria-pressed"), "true");
+    assert.equal(roadmapCard(fixture.root, "n-concept").getAttribute("aria-pressed"), "false");
+
+    // Child chats stay openable directly with one click from the inspector.
     selectRoadmapCard(fixture.root, "n-concept");
     await fixture.flush();
-    await liveButtons(fixture).find((button) => button.props.label === "Actions")!.props.onClick();
-    const menu = fixture.find("openMenu");
-    assert.equal(menu.props.label, "Session actions for First teaching chat");
-    const open = menu.props.items.find((item: { key: string }) => item.key === "open");
-    assert.ok(open, "a linked child chat exposes a navigation action in the inspector");
-    await open.onSelect();
+    const open = liveButtons(fixture).find((button) => button.props.label === "Open chat");
+    assert.ok(open, "a linked child chat exposes a direct Open chat button in the inspector");
+    await open.props.onClick();
     assert.deepEqual(fixture.openedSessions, ["chat-1"]);
     assert.equal(
       fixture.calls.filter((call) => call.name.startsWith("architect")).length,
@@ -230,7 +181,7 @@ test("node inspector persists progression and artifact choices and refreshes bad
       nodeId: "n-concept",
       progression: "consolidated",
     });
-    assert.match(fixture.root.textContent ?? "", /2 of 6 nodes consolidated · 1 in progress/);
+    assert.match(fixture.root.querySelector(".lp-roadmap-screen")!.textContent ?? "", /6 roadmap nodes · 2 consolidated · 1 in progress/);
     assert.ok(
       fixture
         .all("mountBadge")
@@ -342,12 +293,124 @@ test("Architect chat sends, shows busy state and adopts notification snapshots a
     await fixture.flush();
     assert.equal(fixture.find("mountStandardComposer").props.model.disabled, false,
       "a path refresh must not replace the new model-selection draft with the old chat");
-    assert.equal(fixture.root.querySelector<HTMLElement>(".lp-architect-pane")!.hidden, false,
+    assert.equal(fixture.root.querySelector<HTMLElement>(".lp-architect-drawer")!.hidden, false,
       "Create a Path opens the Architect surface");
     assert.ok(
       liveButtons(fixture).every((button) => button.props.label !== "Refine Path · on"),
       "a fresh new-path draft is creation, not refinement: the Refine Path toggle stays off",
     );
+  } finally {
+    fixture.restore();
+  }
+});
+
+test("active course scrapes appear as unfiled library cards and hide inside other folders", async () => {
+  const scrape: CourseScrapeJobView = {
+    id: "scrape-linear-algebra",
+    input: {
+      type: "url",
+      label: "https://example.com/linear-algebra",
+      url: "https://example.com/linear-algebra",
+    },
+    architectChatIds: ["chat-architect"],
+    status: "running",
+    iterations: 2,
+    createdAt: "2026-01-31T09:30:00.000Z",
+    updatedAt: "2026-01-31T09:35:00.000Z",
+    startedAt: "2026-01-31T09:30:00.000Z",
+    courseTitle: "Linear Algebra",
+    stats: { pagesFetched: 8, filesFetched: 1, assetsDownloaded: 2 },
+  };
+  const fixture = createViewFixture({
+    paths: [{ ...makePath(), folder: "math" }],
+    conversations: [snapshot("chat-architect")],
+    scrapes: [scrape],
+  });
+  try {
+    const container = await mounted(fixture, false);
+    assert.equal(container.querySelector<HTMLElement>(".lp-library-screen")!.hidden, false);
+    const scrapeCard = () => container.querySelector<HTMLElement>(".lp-scrape-card");
+    assert.ok(scrapeCard(), "an active scrape is visible in the library before any path exists");
+    assert.match(scrapeCard()!.textContent ?? "", /Linear Algebra/);
+    assert.match(scrapeCard()!.textContent ?? "", /unfiled until a roadmap is created/);
+    assert.ok(
+      fixture.calls.some((call) => call.name === "scrapes.list" &&
+        (call.input as { architectChatId?: string }).architectChatId === undefined),
+      "the library reads all scrape jobs rather than only one Architect conversation",
+    );
+
+    const folderRow = (label: string) => [...container.querySelectorAll<HTMLElement>(".lp-overview-folder-row")]
+      .find((row) => (row.textContent ?? "").includes(label));
+    fire(folderRow("math")!, "click");
+    await fixture.flush();
+    assert.equal(scrapeCard(), null, "a scrape is not filed inside Math merely because its subject is math");
+
+    fire(folderRow("Unfiled")!, "click");
+    await fixture.flush();
+    assert.ok(scrapeCard(), "the scrape appears again under Unfiled");
+  } finally {
+    fixture.restore();
+  }
+});
+
+test("Architect pane shows course scrape progress and cancels an active scrape", async () => {
+  const scrape: CourseScrapeJobView = {
+    id: "scrape-algebra",
+    input: {
+      type: "url",
+      label: "https://tutorial.math.lamar.edu/Classes/Alg/Alg.aspx",
+      url: "https://tutorial.math.lamar.edu/Classes/Alg/Alg.aspx",
+    },
+    architectChatIds: ["chat-architect"],
+    status: "running",
+    iterations: 3,
+    createdAt: "2026-01-31T09:30:00.000Z",
+    updatedAt: "2026-01-31T09:35:00.000Z",
+    startedAt: "2026-01-31T09:30:00.000Z",
+    courseTitle: "Algebra",
+    stats: { pagesFetched: 12, filesFetched: 2, externalFetched: 1, assetsDownloaded: 4 },
+    warnings: ["One duplicate practice page was skipped."],
+  };
+  const fixture = createViewFixture({
+    paths: [makePath()],
+    conversations: [snapshot("chat-architect")],
+    scrapes: [scrape],
+  });
+  try {
+    const container = await mounted(fixture);
+    await fixture.flush();
+    const strip = container.querySelector<HTMLElement>(".lp-scrape-strip")!;
+    assert.equal(strip.hidden, false);
+    assert.match(strip.textContent ?? "", /Algebra/);
+    assert.match(strip.textContent ?? "", /scraping/);
+    assert.match(strip.textContent ?? "", /3 iterations · 12 pages · 2 files · 1 external · 4 assets/);
+    assert.match(strip.textContent ?? "", /duplicate practice page/);
+    assert.ok(
+      fixture.calls.some((call) => call.name === "scrapes.list" &&
+        (call.input as { architectChatId?: string }).architectChatId === "chat-architect"),
+      "the pane reads authoritative scrape state for its own conversation",
+    );
+
+    const cancel = liveButtons(fixture).find((button) => button.props.label === "Cancel scrape");
+    assert.ok(cancel, "active scrape exposes a separate cancel control");
+    await cancel.props.onClick();
+    await fixture.flush();
+    await fixture.flush();
+    assert.ok(
+      fixture.calls.some((call) => call.name === "scrapes.cancel" && (call.input as { id: string }).id === "scrape-algebra"),
+    );
+    assert.match(strip.textContent ?? "", /cancelled/);
+    assert.equal(
+      liveButtons(fixture).some((button) => button.props.label === "Cancel scrape"),
+      false,
+      "terminal scrapes no longer expose cancellation",
+    );
+
+    const reads = fixture.calls.filter((call) => call.name === "scrapes.list").length;
+    fixture.emit("course-scrapes-changed", { job: scrape });
+    await fixture.flush();
+    assert.ok(fixture.calls.filter((call) => call.name === "scrapes.list").length > reads,
+      "scrape notifications refetch rather than trusting the event payload");
   } finally {
     fixture.restore();
   }
@@ -438,7 +501,8 @@ test("background refreshes keep the conversation in view and select the path it 
     fixture.emit("paths-changed", { id: shaders.id, created: true });
     await fixture.flush();
     assert.equal(loads(), before);
-    assert.equal(fixture.root.querySelector<HTMLSelectElement>("select")?.value, "path-shaders");
+    assert.equal(fixture.root.querySelector<HTMLElement>(".lp-roadmap-screen")!.hidden, false);
+    assert.match(fixture.root.querySelector<HTMLElement>(".lp-roadmap-screen .lp-course-page-title")!.textContent ?? "", /Shaders roadmap/);
   } finally {
     fixture.restore();
   }
@@ -451,26 +515,27 @@ test("Refine Path over an unsent draft opens the selected path's conversation", 
     await liveButtons(fixture).find((button) => button.props.label === "Create a Path")!.props.onClick();
     await fixture.flush();
     assert.equal(fixture.find("mountStandardComposer").props.model.disabled, false, "a new draft is open");
-    const refine = () => liveButtons(fixture).find((button) => String(button.props.label).startsWith("Refine Path"))!;
+    const refine = () => liveButtons(fixture).find((button) => button.props.label === "Refine")!;
     // One press refines: the selected path's conversation replaces the draft.
     await refine().props.onClick();
     await fixture.flush();
     assert.equal(fixture.find("mountStandardComposer").props.model.disabled, true,
       "the path's existing conversation replaced the draft");
     assert.equal(fixture.calls.filter((call) => call.name === "architect.create").length, 0);
-    assert.ok(liveButtons(fixture).some((button) => button.props.label === "Refine Path · on"),
+    assert.equal(fixture.root.querySelector<HTMLElement>(".lp-architect-drawer")!.hidden, false,
       "the pane now refines the selected path");
-    // While refining the selected path, the toggle closes the pane again.
-    await refine().props.onClick();
+    // The drawer's own close control dismisses it without losing the conversation.
+    const closeArchitect = liveButtons(fixture).find((button) => button.props.label === "Close Architect")!;
+    await closeArchitect.props.onClick();
     await fixture.flush();
-    assert.equal(fixture.root.querySelector<HTMLElement>(".lp-architect-pane")!.hidden, true);
+    assert.equal(fixture.root.querySelector<HTMLElement>(".lp-architect-drawer")!.hidden, true);
   } finally {
     fixture.restore();
   }
 });
 
 test("switching paths must not steal the pane from a running new-path conversation", async () => {
-  const linear = makePath();
+  const linear = { ...makePath(), updatedAt: "2026-02-03T00:00:00.000Z" };
   const geometry = { ...makePath(), id: "path-geometry", title: "Geometry", architectChatId: "chat-geometry" };
   const fixture = createViewFixture({
     paths: [linear, geometry],
@@ -488,7 +553,10 @@ test("switching paths must not steal the pane from a running new-path conversati
       (call.input as { id: string }).id === "chat-geometry").length;
 
     // The learner browses to another path while the new-path run is working.
-    setSelect(fixture.root.querySelector<HTMLSelectElement>(".lp-path-select")!, "path-geometry");
+    await liveButtons(fixture).find((button) => button.props.label === "Library")!.props.onClick();
+    await fixture.flush();
+    fire(fixture.root.querySelector<HTMLElement>('.lp-path-card[data-path-id="path-geometry"]')!, "click");
+    await fixture.flush();
     await fixture.flush();
     assert.equal(geometryLoads(), 0,
       "selecting another path must not load its conversation over the run in progress");
@@ -552,7 +620,7 @@ test("document upload surfaces conversion errors without saving and saves on suc
   const fixture = createViewFixture({ paths: [path], conversations: [snapshot("chat-architect")] });
   try {
     await mounted(fixture);
-    const input = fixture.root.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const input = fixture.root.querySelector<HTMLInputElement>('.lp-architect-drawer input[type="file"]')!;
     assert.ok(input, "the Architect surface owns a native file picker");
     const file = new File(["not text"], "broken.pdf", { type: "application/pdf" });
 
@@ -599,7 +667,7 @@ test("onResync re-reads paths and the Architect conversation after missed notifi
   });
   try {
     await mounted(fixture);
-    assert.match(fixture.root.querySelector<HTMLElement>(".lp-goal")!.textContent ?? "", /Build durable/);
+    assert.match(fixture.root.querySelector<HTMLElement>(".lp-roadmap-screen .lp-course-goal")!.textContent ?? "", /Build durable/);
 
     const changed: LearningPath = {
       ...path,
@@ -612,7 +680,7 @@ test("onResync re-reads paths and the Architect conversation after missed notifi
     fixture.conversations.set("chat-architect", conversation);
     await fixture.flush();
     assert.match(
-      fixture.root.querySelector<HTMLElement>(".lp-goal")!.textContent ?? "",
+      fixture.root.querySelector<HTMLElement>(".lp-roadmap-screen .lp-course-goal")!.textContent ?? "",
       /Build durable/,
       "a missed notification leaves the view stale",
     );
@@ -625,7 +693,7 @@ test("onResync re-reads paths and the Architect conversation after missed notifi
     assert.ok(names.includes("paths.get"));
     assert.ok(names.includes("architect.get"));
     assert.match(
-      fixture.root.querySelector<HTMLElement>(".lp-goal")!.textContent ?? "",
+      fixture.root.querySelector<HTMLElement>(".lp-roadmap-screen .lp-course-goal")!.textContent ?? "",
       /Updated goal after reconnect\./,
     );
     assert.ok(
@@ -643,7 +711,7 @@ test("onResync re-reads paths and the Architect conversation after missed notifi
   }
 });
 
-test("the detailed view floats: it never squeezes the roadmap, and Close deselects", async () => {
+test("the focused lesson docks the inspector in the lesson layout and the breadcrumb returns to the roadmap", async () => {
   const path = makePath();
   const fixture = createViewFixture({
     paths: [path],
@@ -651,47 +719,43 @@ test("the detailed view floats: it never squeezes the roadmap, and Close deselec
   });
   try {
     await mounted(fixture);
-
-    // The inspector is a floating sibling of the body, not a grid column, so
-    // the roadmap and the Architect conversation keep their full width.
-    const body = fixture.root.querySelector<HTMLElement>(".lp-hub-body")!;
-    const pane = fixture.root.querySelector<HTMLElement>(".lp-inspector-pane")!;
-    assert.notEqual(pane.parentElement, body, "the detailed view is not a body column");
-    assert.equal(pane.hidden, false, "the first selected node opens the floating details");
-
-    const close = liveButtons(fixture).find((button) => button.props.label === "Close")!;
-    assert.ok(close, "the floating pane carries a close control");
-    await close.props.onClick();
+    selectRoadmapCard(fixture.root, "n-holistic");
     await fixture.flush();
 
-    assert.equal(pane.hidden, true, "closing deselects and hides the floating window");
-    assert.ok(!fixture.root.querySelector<HTMLElement>(".lp-inspector")!.dataset.nodeId);
-    assert.equal(roadmapCard(fixture.root, "n-holistic").getAttribute("aria-pressed"), "false");
-
-    // The live app refreshes in the background (notifications, resync). A
-    // closed detailed view must stay closed instead of silently reselecting.
-    fixture.emit("paths-changed", { id: path.id });
-    await fixture.flush();
-    fixture.resync();
-    await fixture.flush();
-    assert.equal(pane.hidden, true, "a background refresh never reopens the closed window");
-    assert.ok(!fixture.root.querySelector<HTMLElement>(".lp-inspector")!.dataset.nodeId);
-    assert.equal(
-      body.querySelectorAll<HTMLElement>(":scope > *").length,
-      2,
-      "the body keeps exactly the roadmap pane and the Architect pane — the details and their workspace tab float",
+    const host = fixture.root.querySelector<HTMLElement>(".lp-lesson-inspector-host")!;
+    const inspector = fixture.root.querySelector<HTMLElement>(".lp-inspector")!;
+    assert.equal(inspector.parentElement, host, "the inspector is part of the focused lesson layout");
+    assert.equal(inspector.dataset.nodeId, "n-holistic");
+    assert.equal(fixture.root.querySelector<HTMLElement>(".lp-lesson-screen")!.hidden, false);
+    assert.equal(fixture.root.querySelector<HTMLElement>(".lp-roadmap-screen")!.hidden, true);
+    assert.ok(
+      fixture.root.querySelector<HTMLElement>(".lp-lesson-rail .lp-outline-node-active"),
+      "the lesson rail marks the current node",
     );
 
-    // Reopening via a card click brings the same inspector back.
-    await selectRoadmapCard(fixture.root, "n-concept");
-    assert.equal(pane.hidden, false);
+    // Background refreshes keep the same focused lesson rather than bouncing
+    // the learner back to an overview.
+    fixture.emit("paths-changed", { id: path.id });
+    await fixture.flush();
+    await fixture.flush();
+    assert.equal(fixture.root.querySelector<HTMLElement>(".lp-inspector")!.dataset.nodeId, "n-holistic");
+    assert.equal(fixture.root.querySelector<HTMLElement>(".lp-lesson-screen")!.hidden, false);
+
+    const breadcrumb = fixture.root.querySelector<HTMLElement>(".lp-lesson-screen .lp-breadcrumb-button")!;
+    fire(breadcrumb, "click");
+    await fixture.flush();
+    assert.equal(fixture.root.querySelector<HTMLElement>(".lp-roadmap-screen")!.hidden, false);
+    assert.equal(roadmapCard(fixture.root, "n-holistic").getAttribute("aria-pressed"), "true");
+
+    selectRoadmapCard(fixture.root, "n-concept");
+    await fixture.flush();
     assert.equal(fixture.root.querySelector<HTMLElement>(".lp-inspector")!.dataset.nodeId, "n-concept");
   } finally {
     fixture.restore();
   }
 });
 
-test("the floating details auto-hide their title bar on scroll and expand on demand", async () => {
+test("inspector shows module context, supports Back navigation on links, and Architect has a direct close control", async () => {
   const path = makePath();
   const fixture = createViewFixture({
     paths: [path],
@@ -699,226 +763,57 @@ test("the floating details auto-hide their title bar on scroll and expand on dem
   });
   try {
     await mounted(fixture);
-
-    // The frame carries a drag grip; an inner scroller owns the overflow so
-    // the grip never scrolls with the content, and the bar sits inside it.
-    const pane = fixture.root.querySelector<HTMLElement>(".lp-inspector-pane")!;
-    const scroller = pane.querySelector<HTMLElement>(".lp-inspector-scroll")!;
-    const bar = pane.querySelector<HTMLElement>(".lp-inspector-bar")!;
-    assert.ok(pane.querySelector(".lp-inspector-grip"), "the frame exposes a resize grip");
-    assert.ok(!bar.classList.contains("lp-inspector-bar-hidden"), "the bar starts visible");
-
-    // Scrolling down past the threshold fades the bar out of the way…
-    scroller.scrollTop = 100;
-    fire(scroller, "scroll");
-    assert.ok(bar.classList.contains("lp-inspector-bar-hidden"), "scrolling down hides the bar");
-
-    // …and scrolling back up brings the title, Expand and Close back.
-    scroller.scrollTop = 40;
-    fire(scroller, "scroll");
-    assert.ok(!bar.classList.contains("lp-inspector-bar-hidden"), "scrolling up restores the bar");
-
-    // Switching nodes rewinds to the top with the bar in place.
-    scroller.scrollTop = 100;
-    fire(scroller, "scroll");
-    assert.ok(bar.classList.contains("lp-inspector-bar-hidden"));
     await selectRoadmapCard(fixture.root, "n-concept");
-    assert.ok(!bar.classList.contains("lp-inspector-bar-hidden"), "a fresh node starts unscrolled");
+    await fixture.flush();
 
-    // Expand stretches the window across the hub; Restore brings it back. Both
-    // are icon-only: the label stays the accessible name, the icon points to
-    // the corners when collapsed and inward when stretched.
-    const expand = liveButtons(fixture).find((button) => button.props.label === "Expand")!;
-    assert.ok(expand, "the bar carries an expand control");
-    assert.equal(expand.props.iconOnly, true, "the expand control is an icon-only button");
-    assert.match(String(expand.props.icon ?? ""), /M8 3H5/, "the expand icon points to the corners");
-    assert.equal(pane.style.top, "12px", "the floating window pins under the header");
-    await expand.props.onClick();
-    assert.ok(pane.classList.contains("lp-inspector-expanded"), "expanding widens the window");
-    assert.equal(
-      pane.style.top,
-      "12px",
-      "the expanded window keeps the same measured pin — just below the header, flush at the viewport margin once the page scrolls past it — so its bar never tucks under the header (zero rects here pin the margin)",
+    const inspector = fixture.root.querySelector<HTMLElement>(".lp-inspector")!;
+    assert.match(
+      inspector.querySelector<HTMLElement>(".lp-inspector-module")?.textContent ?? "",
+      /Structure first/,
+      "inspector displays the node's parent module",
     );
-    const restore = liveButtons(fixture).find((button) => button.props.label === "Restore")!;
-    assert.ok(restore, "the expand control becomes a restore control");
-    assert.match(String(restore.props.icon ?? ""), /M8 3v3/, "the restore icon points inward");
-    await restore.props.onClick();
-    assert.ok(!pane.classList.contains("lp-inspector-expanded"), "restoring returns to the half");
-    assert.equal(pane.style.top, "12px", "restoring brings the measured pin back");
 
-    // Close is an X, and still deselects with the new bar layout.
-    const close = liveButtons(fixture).find((button) => button.props.label === "Close")!;
-    assert.equal(close.props.iconOnly, true, "the close control is an icon-only button");
-    assert.match(String(close.props.icon ?? ""), /M18 6 6 18/, "the close icon is an X");
-    await close.props.onClick();
+    // Following an interleaved node link enables Back navigation.
+    const interleaved = liveButtons(fixture).find((button) => button.props.label === "Node n-holistic")!;
+    await interleaved.props.onClick();
     await fixture.flush();
-    assert.equal(pane.hidden, true, "close keeps working from the auto-hiding bar");
-  } finally {
-    fixture.restore();
-  }
-});
-
-test("dragging the bar moves the window vertically and horizontally; double-click resets", async () => {
-  const path = makePath();
-  const fixture = createViewFixture({ paths: [path] });
-  try {
-    await mounted(fixture);
-    const pane = fixture.root.querySelector<HTMLElement>(".lp-inspector-pane")!;
-    const bar = pane.querySelector<HTMLElement>(".lp-inspector-bar")!;
-    // Zero rects in the test host pin the window at the viewport margin; the
-    // horizontal offset rides the same mechanism (left is only set from a
-    // measured hub rect, which this host does not provide).
-    assert.equal(pane.style.top, "12px");
-
-    const doc = fixture.root.ownerDocument;
-    // Drag down 100, then back up 40 within the same press.
-    bar.dispatchEvent(pointerEvent(doc, "pointerdown", { pointerId: 7, clientX: 300, clientY: 20, button: 0 }));
-    bar.dispatchEvent(pointerEvent(doc, "pointermove", { pointerId: 7, clientX: 300, clientY: 120 }));
-    assert.equal(pane.style.top, "112px", "the window follows the drag downward");
-    bar.dispatchEvent(pointerEvent(doc, "pointermove", { pointerId: 7, clientX: 250, clientY: 60 }));
-    assert.equal(pane.style.top, "52px", "the offset rides along, up and down");
-    bar.dispatchEvent(pointerEvent(doc, "pointerup", { pointerId: 7 }));
-
-    // The dragged offset survives a background refresh.
-    fixture.emit("paths-changed", { id: path.id });
+    assert.equal(inspector.dataset.nodeId, "n-holistic");
+    const back = liveButtons(fixture).find((button) => button.props.label === "← Back to Node n-concept");
+    assert.ok(back, "inspector offers a Back link to the node jumped from");
+    await back!.props.onClick();
     await fixture.flush();
-    assert.equal(pane.style.top, "52px", "refreshes keep the dragged position");
+    assert.equal(inspector.dataset.nodeId, "n-concept");
 
-    // Never above the viewport margin, however far up the pointer goes.
-    bar.dispatchEvent(pointerEvent(doc, "pointerdown", { pointerId: 8, clientX: 300, clientY: 40, button: 0 }));
-    bar.dispatchEvent(pointerEvent(doc, "pointermove", { pointerId: 8, clientX: 300, clientY: -600 }));
-    assert.equal(pane.style.top, "12px", "the window never leaves the viewport");
-    bar.dispatchEvent(pointerEvent(doc, "pointerup", { pointerId: 8 }));
-
-    // A double-click on the bar puts the window back where it pins.
-    bar.dispatchEvent(pointerEvent(doc, "pointerdown", { pointerId: 9, clientX: 300, clientY: 20, button: 0 }));
-    bar.dispatchEvent(pointerEvent(doc, "pointermove", { pointerId: 9, clientX: 300, clientY: 120 }));
-    bar.dispatchEvent(pointerEvent(doc, "pointerup", { pointerId: 9 }));
-    assert.equal(pane.style.top, "112px");
-    fire(bar, "dblclick");
-    assert.equal(pane.style.top, "12px", "a double-click resets the pinned default");
-
-    // A press on a tab is the tab's own, never a window move.
-    const tab = bar.querySelector<HTMLElement>(".lp-tab")!;
-    tab.dispatchEvent(pointerEvent(doc, "pointerdown", { pointerId: 10, clientX: 30, clientY: 20, button: 0 }));
-    tab.dispatchEvent(pointerEvent(doc, "pointermove", { pointerId: 10, clientX: 30, clientY: 220 }));
-    assert.equal(pane.style.top, "12px", "the tab's own press is not a window move");
-    tab.dispatchEvent(pointerEvent(doc, "pointerup", { pointerId: 10 }));
+    // Opening Create a Path can be dismissed directly with Close Architect.
+    await liveButtons(fixture).find((button) => button.props.label === "Create a Path")!.props.onClick();
+    await fixture.flush();
+    assert.equal(fixture.root.querySelector<HTMLElement>(".lp-architect-drawer")!.hidden, false);
+    const closeArchitect = liveButtons(fixture).find((button) => button.props.label === "Close Architect");
+    assert.ok(closeArchitect, "Architect pane carries its own close button");
+    await closeArchitect!.props.onClick();
+    await fixture.flush();
+    assert.equal(fixture.root.querySelector<HTMLElement>(".lp-architect-drawer")!.hidden, true);
   } finally {
     fixture.restore();
   }
 });
 
-test("the floating window stays below the host's standing view header while the view scrolls", async () => {
-  const path = makePath();
-  const fixture = createViewFixture({ paths: [path] });
-  try {
-    // The real host keeps its view header ("Learning Paths") standing above
-    // the plugin's own scrolling region: a static top bar beside a scroll
-    // container, so scrolling the region never moves the header. This test
-    // host has no layout engine, so the chrome is stubbed to that shape.
-    const doc = fixture.root.ownerDocument;
-    const topBar = doc.createElement("header");
-    topBar.textContent = "Learning Paths";
-    const scrollRegion = doc.createElement("div");
-    topBar.getBoundingClientRect = () =>
-      ({ top: 0, bottom: 60, left: 0, right: 1024, width: 1024, height: 60, x: 0, y: 0, toJSON() {} }) as DOMRect;
-    scrollRegion.getBoundingClientRect = () =>
-      ({ top: 60, bottom: 800, left: 0, right: 1024, width: 1024, height: 740, x: 0, y: 60, toJSON() {} }) as DOMRect;
-    Object.defineProperty(scrollRegion, "scrollHeight", { value: 4000 });
-    Object.defineProperty(scrollRegion, "clientHeight", { value: 740 });
-    doc.body.insertBefore(topBar, fixture.root);
-    doc.body.insertBefore(scrollRegion, fixture.root);
-    scrollRegion.append(fixture.root);
-    const view = doc.defaultView as unknown as {
-      getComputedStyle?: (candidate: Element) => { position: string; overflowY: string };
-    };
-    view.getComputedStyle = (candidate: Element) => ({
-      position: "static",
-      overflowY: candidate === (scrollRegion as Element) ? "auto" : "visible",
-    });
-
-    await mounted(fixture);
-    await selectRoadmapCard(fixture.root, "n-skill");
-    const pane = fixture.root.querySelector<HTMLElement>(".lp-inspector-pane")!;
-    assert.equal(pane.style.top, "72px", "the pin clears the standing header (60 + 12 breathing room)");
-
-    // Scrolling the plugin's own region re-pins under the header instead of
-    // jumping to the viewport top, in both window shapes.
-    fire(scrollRegion, "scroll");
-    assert.equal(pane.style.top, "72px", "scrolling keeps the window under the standing header");
-    const expand = liveButtons(fixture).find((button) => button.props.label === "Expand")!;
-    await expand.props.onClick();
-    assert.equal(pane.style.top, "72px", "the expanded window clears the standing header too");
-    const restore = liveButtons(fixture).find((button) => button.props.label === "Restore")!;
-    await restore.props.onClick();
-
-    // Dragging up cannot tuck the window under the header either.
-    const bar = pane.querySelector<HTMLElement>(".lp-inspector-bar")!;
-    bar.dispatchEvent(pointerEvent(doc, "pointerdown", { pointerId: 11, clientX: 300, clientY: 80, button: 0 }));
-    bar.dispatchEvent(pointerEvent(doc, "pointermove", { pointerId: 11, clientX: 300, clientY: -400 }));
-    assert.equal(pane.style.top, "72px", "a drag never lifts the window above the header pin");
-    bar.dispatchEvent(pointerEvent(doc, "pointerup", { pointerId: 11 }));
-  } finally {
-    fixture.restore();
-  }
-});
-
-test("the floating window stays below host chrome that is stuck over the scrolling content", async () => {
-  const path = makePath();
-  const fixture = createViewFixture({ paths: [path] });
-  try {
-    await mounted(fixture);
-
-    // Other hosts pin their header over the content with position: sticky.
-    // The chrome is stubbed: a sticky header element above the plugin's
-    // container with a measured-looking rect, and a getComputedStyle that
-    // reports its position.
-    const doc = fixture.root.ownerDocument;
-    const hostHeader = doc.createElement("header");
-    hostHeader.className = "host-view-header";
-    hostHeader.textContent = "Learning Paths";
-    hostHeader.getBoundingClientRect = () =>
-      ({ top: 0, bottom: 56, left: 0, right: 1024, width: 1024, height: 56, x: 0, y: 0, toJSON() {} }) as DOMRect;
-    doc.body.insertBefore(hostHeader, fixture.root);
-    const view = doc.defaultView as unknown as {
-      getComputedStyle?: (candidate: Element) => { position: string; overflowY: string };
-    };
-    view.getComputedStyle = (candidate: Element) => ({
-      position: candidate === (hostHeader as Element) ? "sticky" : "static",
-      overflowY: "visible",
-    });
-
-    await selectRoadmapCard(fixture.root, "n-skill");
-    const pane = fixture.root.querySelector<HTMLElement>(".lp-inspector-pane")!;
-    assert.equal(pane.style.top, "68px", "the pin clears the stuck host header (56 + 12 breathing room)");
-
-    fire(fixture.root, "scroll");
-    assert.equal(pane.style.top, "68px", "scrolling keeps the window under the stuck header");
-  } finally {
-    fixture.restore();
-  }
-});
-
-test("an empty hub offers Create a Path and does not invent a roadmap or inspector node", async () => {
+test("an empty library offers Create a Path without inventing a roadmap or inspector node", async () => {
   const fixture = createViewFixture();
   try {
     await mounted(fixture);
-    assert.equal(fixture.root.querySelector<HTMLElement>(".lp-architect-pane")!.hidden, false);
-    assert.match(fixture.root.textContent ?? "", /No learning paths yet/);
-    assert.match(fixture.root.querySelector<HTMLElement>(".lp-inspector")!.textContent ?? "", /Select a node/);
-    assert.equal(
-      fixture.root.querySelectorAll(".lp-roadmap-card").length,
-      0,
-      "no empty roadmap is drawn without a path",
-    );
+    assert.equal(fixture.root.querySelector<HTMLElement>(".lp-library-screen")!.hidden, false);
+    assert.equal(fixture.root.querySelector<HTMLElement>(".lp-architect-drawer")!.hidden, true, "creation starts as a closed drawer");
+    assert.match(fixture.root.textContent ?? "", /Create a course roadmap from a source, PDF, or goal\./);
+    assert.equal(fixture.root.querySelectorAll(".lp-roadmap-card").length, 0, "no empty roadmap is drawn without a path");
+
     const create = liveButtons(fixture).find((button) => button.props.label === "Create a Path")!;
     await create.props.onClick();
     await fixture.flush();
+    assert.equal(fixture.root.querySelector<HTMLElement>(".lp-architect-drawer")!.hidden, false, "Create a Path opens the Architect drawer");
     assert.equal(fixture.conversations.size, 0, "opening a draft does not lock in the model yet");
-    assert.equal(fixture.paths.size, 0, "the Architect creates paths through save_learning_path, not the header");
-    assert.ok(fixture.all("mountMarkdown").length === 0);
+    assert.equal(fixture.paths.size, 0, "the Architect creates paths through save_learning_path, not the library shell");
+    assert.equal(fixture.all("mountMarkdown").length, 0);
   } finally {
     fixture.restore();
   }
@@ -935,10 +830,12 @@ test("Path Hub exports the selected path as JSON and Markdown from its menu", as
       },
     });
     await fixture.flush();
+    await fixture.flush();
+    await openFirstPath(fixture);
 
     const exportButton = () =>
-      fixture.findLast("mountButton", (record) => record.props.label === "Export Path");
-    assert.equal(exportButton().props.disabled, false);
+      fixture.findLast("mountButton", (record) => record.props.label === "Export");
+    assert.notEqual(exportButton().props.disabled, true);
     await exportButton().props.onClick();
     const jsonMenu = fixture.findLast("openMenu");
     assert.equal(jsonMenu.props.label, "Export learning path");
@@ -979,14 +876,16 @@ test("Path Hub exports the selected path as JSON and Markdown from its menu", as
   }
 });
 
-test("Path Hub disables Export Path when there is no selected path", async () => {
+test("Path Hub exposes no Export control when there is no selected path", async () => {
   const fixture = createViewFixture();
   try {
     mountPathHub(fixture.context, fixture.root, fixture.context.signal);
     await fixture.flush();
-    const exportButton = fixture.find("mountButton", (record) => record.props.label === "Export Path");
-    assert.equal(exportButton.props.disabled, true);
-    await exportButton.props.onClick();
+    assert.equal(
+      fixture.all("mountButton").some((record) => record.props.label === "Export" && record.disposed === 0),
+      false,
+      "there is no meaningful course export before a course is open",
+    );
     assert.equal(fixture.all("openMenu").length, 0);
   } finally {
     fixture.restore();
@@ -998,11 +897,13 @@ test("Add to workspace converts the document and files it linked grounds to the 
   const fixture = createViewFixture({ paths: [path] });
   try {
     await mounted(fixture);
+    selectRoadmapCard(fixture.root, "n-holistic");
+    await fixture.flush();
     const button = liveButtons(fixture).find((record) => record.props.label === "Add to workspace");
     assert.ok(button, "the Architect surface carries the workspace upload affordance");
 
     await button!.props.onClick();
-    const input = fixture.root.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const input = fixture.root.querySelector<HTMLInputElement>('.lp-architect-drawer input[type="file"]')!;
     assert.ok(input, "the affordance opens the shared native file picker");
     fixture.toMarkdown = async () => ({
       name: "paper.md",
@@ -1056,7 +957,7 @@ test("Add to workspace without a selected path declines in the status line", asy
     const button = liveButtons(fixture).find((record) => record.props.label === "Add to workspace");
     assert.ok(button, "the affordance stays available so it can explain itself");
     await button!.props.onClick();
-    const input = fixture.root.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const input = fixture.root.querySelector<HTMLInputElement>('.lp-architect-drawer input[type="file"]')!;
     const file = new File(["# Paper"], "paper.md", { type: "text/markdown" });
     Object.defineProperty(input, "files", { configurable: true, value: { item: () => file } });
     fire(input, "change");

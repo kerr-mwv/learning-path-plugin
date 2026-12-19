@@ -160,3 +160,62 @@ Because learners and domains vary widely, artifacts are **configurable** (global
 - **Watchpoint:** An unresolved Error Ledger entry automatically injected into the agent brief of subsequent or interleaved sessions so the agent can test whether the difficulty has genuinely been overcome.
 - **Advisory Pivot Suggestion:** A non-enforced proposal surfaced when a node genuinely isn't sticking, recommending an optional detour (such as a `bridge`, `skill`, or `contrast` node) that only alters the path if explicitly approved by the learner.
 - **Learner Workspace Link (`grounds` / `informs` / `produced_by`):** The three filing relations a Workspace item can carry toward a node — what an item grounds, informs or was produced by. Filing is learner-owned and ungated: any item may link to any node regardless of progression state.
+
+---
+
+## 4. Structured Practice & Course Ingestion (Experimental)
+
+Two experimental features extend the framework's reach from "design a path" to
+"ingest a real course and practice its actual problems."
+
+### Course Scraping
+
+The Path Architect can delegate durable, resumable course ingestion to an
+external OpenCode ACP process. OpenCode crawls a URL or uploaded source,
+extracts Markdown artifacts (notes, practice problems, assignments, exams,
+references), and writes them to a job workspace. The plugin validates every
+artifact before importing it into the source library — the agent can be
+flexible in how it crawls, but only validated Markdown enters the learner's
+corpus. This extends **Principle 1 (Canonical Source Grounding)** from
+"hand-picked textbooks" to "any reputable course page," while keeping the
+plugin as the strict gatekeeper of what becomes learner-facing material.
+
+### Structured Practice Corpus
+
+When a scraped course contains practice problems, the plugin imports them as a
+structured corpus: sets of real problems with prompts, optional solutions, and
+assets, targeted at specific nodes or module checkpoints. Problems carry
+epistemic states (`unattempted → attempted → solved | needs_review`) tracked
+with attribution and notes.
+
+This extends **Principle 6 (Generative Artifacts)** and **Principle 7 (Ungated
+Progression)** into practice: real problems from the source material become
+first-class study targets alongside path nodes. The tutor in a linked Practice
+session reads problems through bounded tools and updates states only when the
+learner's work genuinely demonstrates a transition — never as a gate, never
+automatically. Solutions are tutor reference, not learner text: they are never
+revealed before a genuine attempt or an explicit learner request.
+
+The practice corpus is deliberately **not** a scheduling or mastery-tracking
+system. Problem states are honest inventory ("3 of 12 attempted"), not
+progress bars or completion targets. The same anti-scheduling constraints from
+Principle 7 apply: no dates, no streaks, no "you should be further along"
+framing.
+
+### Glossary additions
+
+- **Practice Corpus:** A per-path collection of structured practice sets
+  extracted from a scraped course. Each set has a kind (`practice`,
+  `assignment`, `exam`), a target (node or module checkpoint), and problems
+  with prompts, optional solutions, and assets.
+- **Practice Problem State:** The epistemic status of one problem:
+  `unattempted`, `attempted`, `solved`, or `needs_review`. Transitions are
+  recorded by the tutor in a linked Practice session with attribution and
+  optional notes. States are inventory, not obligation.
+- **Course Scrape Job:** A durable, resumable ingestion task that delegates
+  crawling to OpenCode ACP. The plugin owns the job record, validation, and
+  import; OpenCode owns the crawl frontier and extraction decisions.
+- **Practice Extraction:** The machine-readable contract
+  (`practice-index.json`) that OpenCode writes and the plugin validates before
+  importing structured practice sets. See
+  [`docs/practice-extraction.md`](./docs/practice-extraction.md).
