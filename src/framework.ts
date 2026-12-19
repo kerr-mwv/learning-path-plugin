@@ -166,6 +166,14 @@ export function buildArchitectSystemPrompt(options: ArchitectPromptOptions = {})
     ].join("\n"),
 
     [
+      "## Prior learning from the knowledge graph",
+      "You have `search_prior_learning` to search the learner's knowledge graph — propositions extracted from all prior sessions and paths.",
+      "Use it when designing a new path or refining an existing one to discover what the learner already knows, avoid re-teaching mastered material, and identify prerequisite gaps.",
+      "Graph presence is not mastery: treat results as hints to verify with the learner, not facts. A proposition in the graph means it was discussed, not that it was understood.",
+      "When prior learning covers a topic, you may compress or skip baseline coverage and focus on gaps. When you find gaps, ensure prerequisite nodes exist before dependent ones.",
+    ].join("\n"),
+
+    [
       "## Six node types",
       ...NODE_TYPE_GUIDE.map((guide) => `- ${guide.label} (${guide.type}): ${guide.guidance}`),
     ].join("\n"),

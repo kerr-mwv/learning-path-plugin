@@ -18,7 +18,7 @@ import {
 import { ARCHITECT_FILE, SOURCES_DIRECTORY } from "../src/store.ts";
 import { AT, makePath, rawPath } from "./fixtures.ts";
 import { validateToolArguments } from "@earendil-works/pi-ai";
-import type { PluginAgentTool } from "learnharness-plugin-api";
+import type { PluginAgentTool, GraphNode } from "learnharness-plugin-api";
 import { createHost } from "./host.ts";
 import type { TestHost } from "./host.ts";
 
@@ -67,7 +67,7 @@ test("Architect definition is reconstructed on activation and released on cleanu
   assert.ok(definition);
   assert.deepEqual(
     (definition.tools ?? []).map((tool) => tool.name),
-    ["list_uploaded_sources", "read_uploaded_source_chunk", "get_learning_path", "save_learning_path", "save_learning_path_json"],
+    ["list_uploaded_sources", "read_uploaded_source_chunk", "get_learning_path", "save_learning_path", "save_learning_path_json", "search_prior_learning"],
   );
   assert.match(definition.instructions, /Learning Path Architect/);
   assert.deepEqual(definition.model, {
@@ -200,6 +200,88 @@ test("read_uploaded_source_chunk streams bounded windows and never the whole boo
   });
   assert.equal(tooLarge.isError, true);
   assert.match(tooLarge.details.error, /limit must be an integer/);
+});
+
+test("search_prior_learning queries the knowledge graph and returns provenance", async (t) => {
+  const graphNodes: GraphNode[] = [
+    {
+      id: "n_eigenvalues",
+      name: "Eigenvalues",
+      statement: "An eigenvalue is a scalar that stretches a vector without changing its direction.",
+      aliases: ["characteristic value", "latent root"],
+      createdAt: "2026-01-01T00:00:00.000Z",
+      provenance: [{ chatId: "chat_math_101", messageId: "msg_1" }],
+    },
+    {
+      id: "n_recursion",
+      name: "Recursion",
+      statement: "Recursion solves a problem by breaking it into smaller instances of the same problem.",
+      aliases: ["self-reference"],
+      createdAt: "2026-01-02T00:00:00.000Z",
+      provenance: [{ chatId: "chat_cs_101", messageId: "msg_2" }],
+    },
+    {
+      id: "n_eigenvectors",
+      name: "Eigenvectors",
+      statement: "An eigenvector is a non-zero vector that only changes scale under a linear transformation.",
+      aliases: [],
+      createdAt: "2026-01-03T00:00:00.000Z",
+      provenance: [
+        { chatId: "chat_math_101", messageId: "msg_3" },
+        { chatId: "chat_physics_201", messageId: "msg_4" },
+      ],
+    },
+  ];
+
+  const h = createHost({ graph: () => graphNodes });
+  t.after(() => h.close());
+  await createConversation(h);
+
+  // Search by topic — should find eigenvalue-related propositions.
+  const eigen = await h.runTool<ToolResult>("search_prior_learning", { query: "eigenvalue vector" });
+  assert.equal(eigen.isError, undefined);
+  assert.ok(Array.isArray(eigen.details.results));
+  assert.ok(eigen.details.results.length > 0);
+  const eigenResult = eigen.details.results.find((r: { id: string }) => r.id === "n_eigenvalues");
+  assert.ok(eigenResult, "should find the eigenvalues proposition");
+  assert.equal(eigenResult.statement, "An eigenvalue is a scalar that stretches a vector without changing its direction.");
+  assert.deepEqual(eigenResult.aliases, ["characteristic value", "latent root"]);
+  assert.deepEqual(eigenResult.provenance, [{ chatId: "chat_math_101", messageId: "msg_1" }]);
+
+  // Search by alias — should also match.
+  const alias = await h.runTool<ToolResult>("search_prior_learning", { query: "characteristic value" });
+  assert.equal(alias.isError, undefined);
+  assert.ok(alias.details.results.some((r: { id: string }) => r.id === "n_eigenvalues"));
+
+  // Search with no matches.
+  const none = await h.runTool<ToolResult>("search_prior_learning", { query: "quantum chromodynamics" });
+  assert.equal(none.isError, undefined);
+  assert.deepEqual(none.details.results, []);
+
+  // Limit parameter.
+  const limited = await h.runTool<ToolResult>("search_prior_learning", { query: "vector", limit: 1 });
+  assert.equal(limited.isError, undefined);
+  assert.ok(limited.details.results.length <= 1);
+
+  // Empty query is rejected.
+  const empty = await h.runTool<ToolResult>("search_prior_learning", { query: "" });
+  assert.equal(empty.isError, true);
+  assert.match(empty.details.error, /non-empty/);
+
+  // Missing query is rejected.
+  const missing = await h.runTool<ToolResult>("search_prior_learning", {});
+  assert.equal(missing.isError, true);
+});
+
+test("search_prior_learning handles empty graph gracefully", async (t) => {
+  const h = createHost({ graph: () => [] });
+  t.after(() => h.close());
+  await createConversation(h);
+
+  const result = await h.runTool<ToolResult>("search_prior_learning", { query: "anything" });
+  assert.equal(result.isError, undefined);
+  assert.deepEqual(result.details.results, []);
+  assert.match(result.details.message, /empty or unavailable/);
 });
 
 test("save_learning_path validates, links the conversation and preserves identity on update", async (t) => {

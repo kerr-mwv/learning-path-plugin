@@ -29,5 +29,8 @@ export const OPENCODE_CHILD_TOOL_NAME = "learning_path_opencode_delegate";
 
 export const COURSE_SCRAPE_ARCHITECT_TOOL_NAME = "start_course_scrape";
 
+/** Architect-only: search the knowledge graph for prior learning. */
+export const ARCHITECT_GRAPH_SEARCH_TOOL_NAME = "search_prior_learning";
+
 /** Pivots proposed from a child session are limited to surgical repairs. */
 export const CHILD_PIVOT_TYPES = ["bridge", "contrast", "skill"] as const;

@@ -32,7 +32,8 @@ import { runOpenCodeAcpTask } from "./opencode-acp.ts";
 import type { OpenCodeRunOptions, OpenCodeRunResult } from "./opencode-acp.ts";
 import { StoreError } from "./store.ts";
 import type { ArchitectModelConfig, LearningPathStore } from "./store.ts";
-import { COURSE_SCRAPE_ARCHITECT_TOOL_NAME, OPENCODE_ARCHITECT_TOOL_NAME } from "./tool-names.ts";
+import { COURSE_SCRAPE_ARCHITECT_TOOL_NAME, OPENCODE_ARCHITECT_TOOL_NAME, ARCHITECT_GRAPH_SEARCH_TOOL_NAME } from "./tool-names.ts";
+import { readGraphPropositions, searchGraph } from "./graph-context.ts";
 
 /** Stable definition id: conversations reference it across activations. */
 export const ARCHITECT_DEFINITION_ID = "path-architect";
@@ -936,6 +937,96 @@ function remapCoursePracticeSetTool(
   };
 }
 
+/** `search_prior_learning`: search the knowledge graph for what the learner has
+ * already encountered across all sessions and paths. Helps the Architect avoid
+ * re-teaching known material and build on prior knowledge when designing or
+ * refining a path. Read-only; never writes to the graph. */
+function searchPriorLearningTool(
+  ctx: PluginBackendContext,
+  options: ArchitectAgentOptions,
+): PluginAgentTool {
+  return {
+    name: ARCHITECT_GRAPH_SEARCH_TOOL_NAME,
+    description:
+      "Search the learner's knowledge graph for propositions from prior sessions and paths. " +
+      "Use when designing or refining a path to discover what the learner already knows, " +
+      "avoid re-teaching mastered material, and identify prerequisite gaps. " +
+      "Returns matching propositions with their statements and provenance (which sessions touched them). " +
+      "Graph presence is not mastery — treat results as hints to verify with the learner, not facts.",
+    parameters: objectSchema(
+      {
+        query: {
+          type: "string",
+          minLength: 1,
+          maxLength: 2_000,
+          description: "What to search for — a topic, concept, skill, or question (e.g. 'eigenvalues', 'recursion base cases', 'what does the learner know about integrals').",
+        },
+        limit: {
+          type: "number",
+          minimum: 1,
+          maximum: 20,
+          description: "Maximum results to return (default 5, max 20).",
+        },
+      },
+      ["query"],
+    ),
+    execute: async (_toolCallId, rawParams, signal) => {
+      assertLive(ctx, signal);
+      try {
+        const params = readObject(rawParams);
+        if (typeof params.query !== "string" || params.query.trim().length === 0) {
+          throw new Error("query must be a non-empty string.");
+        }
+        const query = params.query.trim();
+        const limit = typeof params.limit === "number" && params.limit >= 1 && params.limit <= 20
+          ? Math.floor(params.limit)
+          : 5;
+
+        const propositions = readGraphPropositions(ctx);
+        if (propositions.length === 0) {
+          return textResult(
+            { results: [], message: "The knowledge graph is empty or unavailable." },
+            "The knowledge graph is empty or unavailable. No prior learning recorded yet.",
+          );
+        }
+
+        // Search without excluding any chat — the Architect benefits from seeing
+        // everything, including the current conversation's contributions.
+        const entries = searchGraph(query, propositions);
+        const limited = entries.slice(0, limit);
+
+        // Enrich with provenance: which sessions touched each proposition.
+        const results = limited.map((entry) => {
+          const node = propositions.find((p) => p.id === entry.id);
+          const provenance = node && Array.isArray(node.provenance)
+            ? node.provenance.slice(0, 10).map((point) => ({
+                chatId: typeof point?.chatId === "string" ? point.chatId.slice(0, 128) : "",
+                messageId: typeof point?.messageId === "string" ? point.messageId.slice(0, 128) : "",
+              }))
+            : [];
+          const aliases = node && Array.isArray(node.aliases)
+            ? node.aliases.slice(0, 5).filter((a): a is string => typeof a === "string").map((a) => a.slice(0, 128))
+            : [];
+          return {
+            id: entry.id,
+            statement: entry.statement,
+            aliases,
+            provenance,
+          };
+        });
+
+        return textResult(
+          { results, total: propositions.length },
+          JSON.stringify({ results, totalPropositions: propositions.length }),
+        );
+      } catch (error) {
+        if (error instanceof Error) return errorResult(error.message);
+        throw error;
+      }
+    },
+  };
+}
+
 /** `opencode_delegate`: delegate complex research, URL reading, codebase inspection,
  * or command execution to an autonomous OpenCode ACP session when necessary. */
 function opencodeDelegateTool(
@@ -1036,6 +1127,7 @@ export function buildArchitectDefinition(
       getLearningPathTool(ctx, options),
       saveLearningPathTool(ctx, options),
       saveLearningPathTool(ctx, options, true),
+      searchPriorLearningTool(ctx, options),
       ...(acpEnabled
         ? [
             startCourseScrapeTool(ctx, options),

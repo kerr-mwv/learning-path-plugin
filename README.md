@@ -225,6 +225,14 @@ first and the agent reviews afterward; `skill` and `bridge` units use the graph
 only for recall and watchpoints. This adds no links, review UI, graph writes,
 progression rules, or automatic path changes.
 
+The Path Architect always has a `search_prior_learning` tool (regardless of the
+graph-tutoring setting) that searches the knowledge graph for propositions from
+prior sessions and paths. When designing or refining a path, the Architect can
+use it to discover what the learner already knows, avoid re-teaching mastered
+material, and identify prerequisite gaps. Results include provenance (which
+sessions touched each proposition). Graph presence is not mastery — the
+Architect is instructed to treat results as hints to verify with the learner.
+
 **Intentional delivery boundary:** the opening brief from `sessions.prepare` is
 staged as a learner-visible user message. It therefore never contains retrieved
 graph propositions, even when enabled. Agent-only context is added when a linked
@@ -479,7 +487,7 @@ typecheck` explains this if the folder is missing.
 | --- | --- |
 | `domain`, `framework` | Schema validation, prompt/brief invariants, no scheduling language |
 | `store` | Atomic writes, corrupt/future-version refusal, source dedupe |
-| `backend`, `diagnostics`, `session-rpc` | Architect lifecycle, RPC writes, watchpoints, pivots, settings, deletion |
+| `backend`, `diagnostics`, `session-rpc` | Architect lifecycle, RPC writes, watchpoints, pivots, settings, deletion, prior-learning graph search |
 | `native-bridge`, `tool-renderers` | Zero tools for unlinked chats; brief/progress/error/pivot delivery |
 | `path-hub*`, `session-*`, `error-ledger`, `pivot-banner`, `settings-page` | View lifecycle, tree, dialogs, session launch/link/navigation |
 | `build` | `dist/` layout, manifest, symlink and `dist/data` refusal |
