@@ -187,6 +187,24 @@ Knowledge Graph records.
 There is deliberately **no scheduling**: no hours, days, streaks or completion
 dates. Any node can be opened at any time.
 
+## Keyboard navigation
+
+The Path Hub is usable without a pointer:
+
+- Opening the view focuses the hub itself. **Tab** moves forward through the
+  view's visible, enabled controls (including the overview, roadmap, node
+  details, workspace and Architect controls) and wraps at the end. Host
+  shortcuts remain unchanged: **Shift+Tab** still cycles the thinking level and
+  **Escape** still belongs to the host's dialog/menu/interaction layers.
+- On the roadmap, **←/→** move between node cards, **↑/↓** move to the matching
+  card in the previous/next module lane, and **Home/End** jump to the first or
+  last card. **Enter/Space** select the focused node as usual. Background
+  refreshes keep focus on the same node card.
+- In the floating node window, **←/→/Home/End** on the tab row switch between
+  Node details and the Workspace ledger. The resize grip is focusable:
+  **←/→** widen or narrow the window and **Home** resets it to the default
+  width. Closing the window returns focus to the node's roadmap card.
+
 ## Experimental learner-first map revisiting
 
 Enable **Settings → Learning Paths → Offer learner-first earlier-map revisits**

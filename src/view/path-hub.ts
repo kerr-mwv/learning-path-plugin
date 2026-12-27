@@ -41,6 +41,7 @@ import { pivotDiscussionPrompt } from "./pivot-banner.ts";
 import type { PivotDecision } from "./pivot-banner.ts";
 import { openLinkExistingSessionDialog } from "./session-dialogs.ts";
 import { createWorkspacePane } from "./workspace-pane.ts";
+import { attachRoadmapArrowTraversal, attachSequentialTabTraversal, focusElement } from "./keyboard-traversal.ts";
 import type { AddNoteInput, AddSourceInput } from "./workspace-pane.ts";
 import type { WorkspaceItemLink } from "../domain.ts";
 import {
@@ -152,6 +153,11 @@ export function mountPathHub(
 ): () => void {
   const document = container.ownerDocument;
   const root = element(document, "div", "lp-hub");
+  // The host keeps the browser Tab default disabled. Give this view its own
+  // keyboard entry point; the host still owns Escape and Shift+Tab.
+  root.setAttribute("tabindex", "-1");
+  root.setAttribute("role", "region");
+  root.setAttribute("aria-label", "Learning Paths");
   container.append(root);
 
   const header = element(document, "header", "lp-header");
@@ -224,8 +230,12 @@ export function mountPathHub(
   inspectorContainer.setAttribute("aria-label", "Node details and workspace");
   inspectorContainer.hidden = true;
   const inspectorGrip = element(document, "div", "lp-inspector-grip");
-  inspectorGrip.setAttribute("aria-hidden", "true");
-  inspectorGrip.title = "Drag to resize · double-click to reset";
+  inspectorGrip.setAttribute("role", "separator");
+  inspectorGrip.setAttribute("aria-label", "Resize node details window");
+  inspectorGrip.setAttribute("aria-orientation", "vertical");
+  inspectorGrip.setAttribute("aria-valuemin", "280");
+  inspectorGrip.setAttribute("tabindex", "0");
+  inspectorGrip.title = "Resize (←/→, Home resets) · Drag or double-click to reset";
   const inspectorScroll = element(document, "div", "lp-inspector-scroll");
   const inspectorBar = element(document, "div", "lp-inspector-bar");
   const inspectorTabs = element(document, "div", "lp-inspector-tabs");
@@ -385,6 +395,13 @@ export function mountPathHub(
     hubError.hidden = message === null;
   }
 
+  function roadmapCardById(nodeId: string): HTMLElement | null {
+    for (const card of root.querySelectorAll<HTMLElement>(".lp-roadmap-card")) {
+      if (card.dataset.nodeId === nodeId) return card;
+    }
+    return null;
+  }
+
   /** Paint selection on the existing cards instead of rebuilding the view, so
    * a keyboard-triggered selection keeps focus on its card. */
   function applySelection(): void {
@@ -398,6 +415,9 @@ export function mountPathHub(
 
   function selectNode(nodeId: string | null): void {
     if (disposed || signal.aborted) return;
+    const previousNodeId = selectedNodeId;
+    const active = document.activeElement as HTMLElement | null;
+    const focusWasInInspector = !!active && inspectorContainer.contains(active);
     selectedNodeId = nodeId;
     // Closing the detailed view is an explicit learner choice: background
     // refreshes must not silently reselect a node and reopen the window.
@@ -406,6 +426,13 @@ export function mountPathHub(
     if (nodeId === null) inspectorTab = "details";
     applySelection();
     renderInspector();
+    // Closing the window from one of its own controls must not strand focus on
+    // a hidden element; return it to the selected (or first) roadmap card.
+    if (nodeId === null && focusWasInInspector) {
+      const target = (previousNodeId ? roadmapCardById(previousNodeId) : null) ??
+        root.querySelector<HTMLElement>(".lp-roadmap-card");
+      if (target) focusElement(target);
+    }
   }
 
   /** Dispose every card badge and the roadmap host. Called on each render and
@@ -501,6 +528,11 @@ export function mountPathHub(
 
   function renderPathView(): void {
     if (disposed || signal.aborted) return;
+    const active = document.activeElement as HTMLElement | null;
+    const activeCard = active && typeof active.closest === "function"
+      ? active.closest<HTMLElement>(".lp-roadmap-card")
+      : null;
+    const focusedNodeId = activeCard && root.contains(activeCard) ? activeCard.dataset.nodeId ?? null : null;
     paneTitle.textContent = "Path roadmap";
     pathPane.setAttribute("aria-label", "Path roadmap");
     pathEmpty.hidden = path !== null;
@@ -508,6 +540,12 @@ export function mountPathHub(
     disposeCards();
     if (path === null) return;
     buildRoadmap();
+    // Refreshes rebuild the cards; keep focus on the same node instead of
+    // dropping it to the document body.
+    if (focusedNodeId) {
+      const restored = roadmapCardById(focusedNodeId);
+      if (restored) focusElement(restored);
+    }
   }
 
   /** Breathing room between the window's top pin and whatever it pins under
@@ -614,6 +652,8 @@ export function mountPathHub(
       if (hubRect.width === 0) return;
       inspectorContainer.style.width = `${hubRect.width}px`;
       inspectorContainer.style.left = `${hubRect.right - hubRect.width}px`;
+      inspectorGrip.setAttribute("aria-valuemax", String(Math.round(hubRect.width)));
+      inspectorGrip.setAttribute("aria-valuenow", String(Math.round(hubRect.width)));
       return;
     }
     const pinnedTop = pinnedTopUnderHeaders();
@@ -623,6 +663,8 @@ export function mountPathHub(
     const width = Math.max(Math.min(inspectorWidth ?? hubRect.width / 2 - 10, hubRect.width), 0);
     inspectorContainer.style.width = `${width}px`;
     inspectorContainer.style.left = `${hubRect.right - width + (inspectorOffset?.x ?? 0)}px`;
+    inspectorGrip.setAttribute("aria-valuemax", String(Math.round(hubRect.width)));
+    inspectorGrip.setAttribute("aria-valuenow", String(Math.round(width)));
   }
 
   function toggleInspectorExpanded(next: boolean): void {
@@ -635,6 +677,54 @@ export function mountPathHub(
     );
     positionInspector();
   }
+
+  const onInspectorGripKeyDown = (event: KeyboardEvent): void => {
+    if (disposed || signal.aborted || inspectorExpanded) return;
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.key !== "Home") return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === "Home") {
+      inspectorWidth = null;
+      positionInspector();
+      return;
+    }
+    const hubRect = root.getBoundingClientRect();
+    const max = hubRect.width > 0 ? hubRect.width : Number.POSITIVE_INFINITY;
+    const current = inspectorWidth ??
+      (hubRect.width > 0 ? Math.max(280, Math.min(hubRect.width / 2 - 10, hubRect.width)) : 280);
+    inspectorWidth = Math.max(280, Math.min(current + (event.key === "ArrowLeft" ? 24 : -24), max));
+    positionInspector();
+  };
+  inspectorGrip.addEventListener("keydown", onInspectorGripKeyDown);
+
+  const onInspectorTabsKeyDown = (event: KeyboardEvent): void => {
+    if (disposed || signal.aborted) return;
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const target = event.target as HTMLElement | null;
+    const tab = target && typeof target.closest === "function"
+      ? target.closest<HTMLButtonElement>(".lp-tab")
+      : null;
+    if (!tab || !inspectorTabs.contains(tab)) return;
+    const tabs = [detailsTab, workspaceTab];
+    let next: number;
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      const index = tabs.indexOf(tab);
+      next = (index + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+    } else if (event.key === "Home") {
+      next = 0;
+    } else if (event.key === "End") {
+      next = tabs.length - 1;
+    } else {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    const nextTab = tabs[next]!;
+    focusElement(nextTab, { scroll: false });
+    nextTab.click();
+  };
+  inspectorTabs.addEventListener("keydown", onInspectorTabsKeyDown);
 
   // The title bar rides at the top of the details, but it must not squat over
   // the content: scrolling down fades it out of the way, and scrolling up (or
@@ -739,6 +829,10 @@ export function mountPathHub(
 
   function renderInspector(): void {
     if (disposed || signal.aborted) return;
+    const active = document.activeElement as HTMLElement | null;
+    const activeSelectLabel = active && active.tagName === "SELECT" && inspectorDetails.contains(active)
+      ? active.getAttribute("aria-label")
+      : null;
     const node = path ? nodeById(path, selectedNodeId) : null;
     inspectorContainer.hidden = node === null;
     // A different node is fresh content: rewind to the top with the bar back
@@ -765,6 +859,13 @@ export function mountPathHub(
     // The ledger renders with the window open regardless of the active tab:
     // switching tabs is instant, with no refetch on the way in.
     workspacePane.render(path, node, workspace);
+    // Progression/artifact changes rebuild the inspector; keep focus on the
+    // same native select instead of dropping it when the replacement mounts.
+    if (activeSelectLabel) {
+      const replacement = [...inspectorDetails.querySelectorAll<HTMLElement>("select")]
+        .find((select) => select.getAttribute("aria-label") === activeSelectLabel);
+      if (replacement) focusElement(replacement);
+    }
   }
 
   /** Tab switch: the ledger keeps its place across refreshes and node
@@ -1383,10 +1484,17 @@ export function mountPathHub(
   if (defaultView) defaultView.addEventListener("resize", onViewChange);
   document.addEventListener("scroll", onViewChange, { capture: true, passive: true });
 
+  const detachSequentialTraversal = attachSequentialTabTraversal(root);
+  const detachRoadmapArrows = attachRoadmapArrowTraversal(root);
+
   const onAbort = (): void => {
     if (disposed) return;
     disposed = true;
     loadToken += 1;
+    detachSequentialTraversal();
+    detachRoadmapArrows();
+    inspectorGrip.removeEventListener("keydown", onInspectorGripKeyDown);
+    inspectorTabs.removeEventListener("keydown", onInspectorTabsKeyDown);
     offNotification();
     offNavigation();
     offResync();
@@ -1402,6 +1510,14 @@ export function mountPathHub(
     root.remove();
   };
   signal.addEventListener("abort", onAbort, { once: true });
+
+  // Enter the hub with focus on its own root so the first Tab/arrow reaches
+  // the plugin's controls without requiring a pointer click first. Never
+  // steal focus that is already inside this view.
+  const activeOnMount = document.activeElement as Node | null | undefined;
+  if (!activeOnMount || !root.contains(activeOnMount)) {
+    focusElement(root, { scroll: false });
+  }
 
   void refreshAll();
 

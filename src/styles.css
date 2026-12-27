@@ -14,6 +14,11 @@
   min-width: 0;
 }
 
+/* The hub is the view's programmatic keyboard entry point, not a control. */
+.lp-hub:focus {
+  outline: none;
+}
+
 /* Header ------------------------------------------------------------------ */
 
 .lp-header {
@@ -218,6 +223,14 @@
 .lp-inspector-grip:hover::after,
 .lp-inspector-grip:active::after {
   background: var(--muted-foreground, #a1a1aa);
+}
+
+.lp-inspector-grip:focus-visible {
+  outline: none;
+}
+
+.lp-inspector-grip:focus-visible::after {
+  background: var(--primary, #6366f1);
 }
 
 .lp-inspector-bar {
@@ -920,7 +933,9 @@
   font: inherit;
 }
 
-.lp-input:focus-visible {
+.lp-input:focus-visible,
+.lp-textarea:focus-visible,
+.lp-checkbox:focus-visible {
   outline: 2px solid var(--chart-1, #6366f1);
   outline-offset: 1px;
 }

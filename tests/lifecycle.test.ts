@@ -5,8 +5,9 @@
  *   learner data on disk;
  * - a late async result cannot write or paint after its view/settings scope has
  *   been unmounted;
- * - dialogs and menus never own keyboard/Escape, and closing them has no side
- *   effect (the host owns dismissal and focus);
+ * - dialogs and menus defer Escape and focus to the host; plugin keyboard
+ *   traversal stays scoped to plugin-owned roots, and closing a dialog has no
+ *   side effect;
  * - `install:local` updates only the packaged `dist/` and preserves the plugin's
  *   sibling `data/` directory, and the build/install scripts run warning-free.
  */
@@ -222,12 +223,13 @@ test("a late settings read after unmount cannot render or save", async (t) => {
   assert.ok(fixture.records.every((record) => record.disposed >= 1));
 });
 
-test("dialogs and menus defer Escape and focus to the host and close without side effects", async (t) => {
+test("dialogs and menus defer Escape/focus to the host; keyboard listeners stay view-scoped", async (t) => {
   const fixture = createViewFixture({ paths: [makePath()] });
   t.after(() => fixture.restore());
 
-  // The plugin must not register keyboard handlers: one physical Escape has one
-  // owner, and that owner is the host's dialog/menu layer.
+  // The plugin must not register document/window keyboard handlers: one
+  // physical Escape has one owner, and that owner is the host's dialog/menu
+  // layer. View-scoped traversal listeners on plugin-owned roots are allowed.
   const document = fixture.root.ownerDocument;
   const keyboardListeners: string[] = [];
   const add = document.addEventListener.bind(document);
@@ -273,7 +275,7 @@ test("dialogs and menus defer Escape and focus to the host and close without sid
   menu.handle.dispose(); // host-owned Escape/outside-click close
   await flushAll(fixture);
   assert.equal(fixture.calls.length, callsBeforeMenuClose);
-  assert.deepEqual(keyboardListeners, [], "the plugin relies on the host for Escape ownership");
+  assert.deepEqual(keyboardListeners, [], "the plugin relies on the host for document-level Escape ownership");
 
   const sourceFiles = fs
     .readdirSync(path.join(project, "src"), { recursive: true, encoding: "utf8" })
@@ -282,8 +284,8 @@ test("dialogs and menus defer Escape and focus to the host and close without sid
     const source = fs.readFileSync(path.join(project, "src", relative), "utf8");
     assert.doesNotMatch(
       source,
-      /addEventListener\(\s*["']key(down|up|press)["']/,
-      `${relative} must not own keyboard/Escape handling`,
+      /(?:^|[^\w.])(?:document|window|globalThis)\.addEventListener\(\s*["']key(down|up|press)["']/,
+      `${relative} must not register document/window keyboard handlers`,
     );
   }
 });
