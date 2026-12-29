@@ -385,3 +385,20 @@ in-memory backend. No model request, network call or browser page is involved.
 ## License
 
 [AGPL-3.0-only](./LICENSE), the same license as the LearnHarness plugin SDK.
+
+### Experimental: create a path from a Teaching chat
+
+Enable **Enable Teaching-chat path creation** in Learning Path settings. From an
+idle, unlinked Teaching session, choose **Learning Path → Create a Path from
+This Lesson…**. You decide when to use the chat as background; the plugin does
+not infer that the lesson is finished from the session phase. Review the saved
+outline, if one exists, and enter a brief summary of the background you want to
+carry forward, or cancel. Confirming opens an unsent Architect draft; no path is
+created, chat attached, or mastery inferred until you act.
+
+The public SDK exposes plan-tree nodes, edges and version, but no authoritative
+completion or pending state. Consequently, a populated outline may still be
+partial. Until that state is available, a learner-written summary is required for
+all handoffs; the outline is reference only and is not sent automatically. The
+Architect view presents a follow-up asking what to study next; answer it before
+reviewing and explicitly approving a proposed path.

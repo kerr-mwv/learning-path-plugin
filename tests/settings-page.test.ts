@@ -239,6 +239,31 @@ test("experimental map revisit toggle defaults off, saves, and restores after fa
   }
 });
 
+test("chat-to-path and map revisit settings save without overwriting each other", async () => {
+  const fixture = createViewFixture();
+  try {
+    mountSettingsPage(fixture.context, fixture.root, fixture.context.signal);
+    await fixture.flush();
+    const toggle = (key: string) => artifactRow(liveRows(fixture, key), key);
+    const chatKey = "chat-to-path-enabled";
+    const mapKey = "map-revisit-enabled";
+    assert.equal(toggle(chatKey).value, false);
+
+    const saving = toggle(chatKey).onChange(true);
+    assert.equal(toggle(mapKey).disabled, true);
+    await saving;
+    assert.equal(toggle(mapKey).disabled, false);
+    await toggle(mapKey).onChange(true);
+    await fixture.flush();
+
+    assert.equal(fixture.settings.chatToPathEnabled, true);
+    assert.equal(fixture.settings.mapRevisitEnabled, true);
+    assert.equal(toggle(chatKey).value, true);
+  } finally {
+    fixture.restore();
+  }
+});
+
 test("settings page exports a path as JSON and Markdown", async () => {
   const path = makePath();
   const fixture = createViewFixture({ paths: [path] });
@@ -306,4 +331,17 @@ test("graph toggle is disabled while its save is in flight", async () => {
   } finally {
     fixture.restore();
   }
+});
+
+test("settings teardown disposes artifact and chat setting rows", async () => {
+  const fixture = createViewFixture();
+  try {
+    const dispose = mountSettingsPage(fixture.context, fixture.root, fixture.context.signal);
+    await fixture.flush();
+    const artifacts = liveRows(fixture, "artifact-concept");
+    const chat = liveRows(fixture, "chat-to-path-enabled");
+    dispose();
+    assert.equal(artifacts.disposed, 1);
+    assert.equal(chat.disposed, 1);
+  } finally { fixture.restore(); }
 });
